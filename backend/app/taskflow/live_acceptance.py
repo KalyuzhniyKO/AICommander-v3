@@ -3,12 +3,13 @@ import argparse
 from uuid import uuid4
 import os
 from backend.app.config import Settings
-from backend.app.budgets.runtime import RuntimeSpend
+from backend.app.budgets.runtime import RuntimeSpend, SpendDenied
 from contextlib import closing
 from hashlib import sha256
 import json
 from pathlib import Path
 import subprocess
+import sqlite3
 import sys
 import time
 
@@ -52,6 +53,44 @@ def replay_only(payload):
         return {'snapshot_hash': snapshot_hash(after), 'replay_hash': snapshot_hash(replay)}
 
 
+def _verified_route(runtime, director):
+    route_args = ('omniroute', director.config.model)
+    base_url = director.omni.base_url
+    policy, route = runtime.route(*route_args, 'analyst', base_url)
+    for role in ('architect', 'developer', 'reviewer'):
+        other_policy, _ = runtime.route(*route_args, role, base_url)
+        if other_policy.fingerprint != policy.fingerprint:
+            raise SpendDenied('server_policy_changed')
+    return policy, route
+
+
+def _check_capacity(policy, route, approved_micro_usd):
+    # Each call reserves the verified maximum, not an estimate of likely usage.
+    # Require enough room for the whole synthetic acceptance before spending any.
+    quote = route.tariff.quote(route.max_input_tokens, route.max_output_tokens)
+    if quote and not approved_micro_usd:
+        raise ValueError('Explicit paid budget required')
+    if MAX_CALLS * quote > approved_micro_usd:
+        raise SpendDenied('acceptance_budget_insufficient')
+    if quote and any(approved_micro_usd > policy.ceiling(scope) for scope in ('global', 'project', 'task')):
+        raise SpendDenied('server_ceiling_exceeded')
+    if policy.max_requests < MAX_CALLS:
+        raise SpendDenied('acceptance_request_limit')
+    if policy.max_total_tokens < MAX_CALLS * (route.max_input_tokens + route.max_output_tokens):
+        raise SpendDenied('acceptance_token_limit')
+
+
+def check_configuration(director, settings, *, approved_micro_usd=0):
+    if type(approved_micro_usd) is not int or approved_micro_usd < 0:
+        raise ValueError('Invalid explicit budget')
+    # Route and capacity checks are local. Use an in-memory ledger so this
+    # inspection cannot create or modify a persistent task or approval.
+    with closing(sqlite3.connect(':memory:')) as conn:
+        policy, route = _verified_route(RuntimeSpend(conn, settings), director)
+        _check_capacity(policy, route, approved_micro_usd)
+    return policy
+
+
 def run_acceptance(director, root, settings, emit=lambda event: None, *, approved_micro_usd=0):
     """root belongs to the caller; the acceptance DB must not already exist."""
     database = Path(root) / 'acceptance.sqlite3'
@@ -63,15 +102,17 @@ def run_acceptance(director, root, settings, emit=lambda event: None, *, approve
     fd = os.open(database, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     os.close(fd)
     events = []
+    with closing(connect(database)) as conn:
+        init_db(conn)
+    preflight_policy = check_configuration(director, settings, approved_micro_usd=approved_micro_usd)
+
     def bind(conn, task_id):
         runtime = RuntimeSpend(conn, settings)
         director.spending = runtime
-        policy, route = runtime.route('omniroute', director.config.model, 'analyst', director.omni.base_url)
-        for role in ('architect', 'developer', 'reviewer'):
-            runtime.route('omniroute', director.config.model, role, director.omni.base_url)
+        policy, route = _verified_route(runtime, director)
+        if policy.fingerprint != preflight_policy.fingerprint:
+            raise SpendDenied('server_policy_changed')
         if route.tariff.quote(route.max_input_tokens, route.max_output_tokens) > 0:
-            if not approved_micro_usd:
-                raise ValueError('Explicit paid budget required')
             for scope in ('global', 'project', 'task'):
                 account = next(a for a in runtime.status(task_id)['accounts'] if a['scope'] == scope)
                 if account['limits']['allow_paid']:
@@ -86,7 +127,6 @@ def run_acceptance(director, root, settings, emit=lambda event: None, *, approve
     for architect in (False, True):
         roles = ['analyst', 'architect', 'developer', 'reviewer'] if architect else ['analyst', 'developer', 'reviewer']
         with closing(connect(database)) as conn:
-            init_db(conn)
             task = Repository(conn).create_task(GOAL)
             bind(conn, task['id'])
             flow = Taskflow(conn, director, mode='hermes')
@@ -152,6 +192,8 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--allow-inference', action='store_true', help='Явно разрешить максимум 8 вызовов по настроенному маршруту')
     mode.add_argument('--replay-only', action='store_true', help=argparse.SUPPRESS)
+    mode.add_argument('--check-only', action='store_true',
+                      help='Check local configuration and policy without model calls or persistent writes')
     parser.add_argument('--workspace', help='New private acceptance directory; retained on failure and success')
     parser.add_argument('--spend-policy', default='', help='Absolute owner-verified runtime policy path')
     parser.add_argument('--approved-micro-usd', type=int, default=0, help='Explicit total paid ceiling in micro-USD, never a top-up')
@@ -165,10 +207,13 @@ def main(argv=None):
         if args.replay_only:
             print(json.dumps(replay_only(payload)))
             return 0
-        if not args.workspace or not Path(args.workspace).is_absolute():
-            raise ValueError('New absolute workspace required')
-        root = Path(args.workspace)
-        root.mkdir(mode=0o700, parents=False, exist_ok=False)
+        if args.allow_inference:
+            if not args.workspace or not Path(args.workspace).is_absolute():
+                raise ValueError('New absolute workspace required')
+            root = Path(args.workspace)
+            root.mkdir(mode=0o700, parents=False, exist_ok=False)
+        elif args.workspace is not None:
+            raise ValueError('Configuration check does not use a workspace')
         hermes = HermesConfig(enabled=True, python=payload['python'], source=payload['source'],
                               expected_commit=payload['expected_commit'], model=payload['model'],
                               timeout_seconds=90, max_output_tokens=768)
@@ -188,6 +233,11 @@ def main(argv=None):
             raise ValueError('Hermes preflight unavailable')
         emit = lambda event: print(json.dumps(event, ensure_ascii=False), flush=True)
         settings = Settings(omniroute=omni, hermes=hermes, spend_policy_file=args.spend_policy)
+        if args.check_only:
+            check_configuration(director, settings, approved_micro_usd=args.approved_micro_usd)
+            emit({'check': 'acceptance_config', 'passed': True, 'scope': 'local_configuration_only',
+                  'planned_bridge_calls': MAX_CALLS, 'bridge_calls': 0, 'live_verified': False})
+            return 0
         events = run_acceptance(director, root, settings, emit, approved_micro_usd=args.approved_micro_usd)
         _require(calls == MAX_CALLS)
         emit({'check': 'acceptance_complete', 'passed': True, 'bridge_calls': calls, 'event_count': len(events),
@@ -195,8 +245,9 @@ def main(argv=None):
         return 0
     except Exception as exc:
         # No SDK output, credentials, paths, prompts or raw exception messages.
-        print(json.dumps({'check': 'acceptance_failed', 'passed': False, 'error_type': type(exc).__name__,
-                          'code': exc.code if isinstance(exc, FlowError) else None, 'bridge_calls': calls}), flush=True)
+        print(json.dumps({'check': 'acceptance_config_failed' if args.check_only else 'acceptance_failed',
+                          'passed': False, 'error_type': type(exc).__name__,
+                          'code': exc.code if isinstance(exc, (FlowError, SpendDenied)) else None, 'bridge_calls': calls}), flush=True)
         return 1
 
 

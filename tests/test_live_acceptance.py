@@ -1,5 +1,7 @@
 """The live acceptance harness is tested with fixtures; these are not live evidence."""
+from contextlib import closing
 import json
+import os
 import time
 from hashlib import sha256
 from backend.app.config import Settings
@@ -136,3 +138,62 @@ def test_paid_ceiling_is_shared_across_chains_and_unknown_cost_stays_null(tmp_pa
         assert account['dispatches_claimed']==8
         assert conn.execute("SELECT COUNT(*) FROM spend_approvals WHERE scope_id='runtime.global'").fetchone()[0]==1
     finally:conn.close()
+
+
+@pytest.mark.parametrize(
+    ('policy_override', 'approved', 'expected'),
+    [
+        ({}, 79, 'acceptance_budget_insufficient'),
+        ({'task_ceiling_micro_usd': 79}, 80, 'server_ceiling_exceeded'),
+        ({'max_requests': 7}, 80, 'acceptance_request_limit'),
+        ({'max_total_tokens': 8 * (65536 + 256) - 1}, 80, 'acceptance_token_limit'),
+    ],
+)
+def test_insufficient_whole_run_capacity_never_dispatches(tmp_path, settings, policy_override, approved, expected):
+    from pathlib import Path
+    from backend.app.budgets.runtime import SpendDenied
+
+    paid_policy(settings)
+    path = Path(settings.spend_policy_file)
+    doc = json.loads(path.read_text())
+    doc.update(policy_override)
+    path.write_text(json.dumps(doc))
+    rpc = FixtureRPC()
+    with pytest.raises(SpendDenied, match=expected):
+        run_acceptance(fixture_director(rpc), tmp_path, settings, approved_micro_usd=approved)
+    assert rpc.calls == []
+    with closing(connect(tmp_path / 'acceptance.sqlite3')) as conn:
+        assert conn.execute('SELECT COUNT(*) FROM spend_permissions').fetchone()[0] == 0
+        assert conn.execute('SELECT COUNT(*) FROM spend_approvals').fetchone()[0] == 0
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Hermes bridge uses a POSIX runtime')
+def test_check_only_cli_validates_locally_without_an_sdk_launch_or_database(tmp_path, settings):
+    source = tmp_path / 'fixture-sdk'
+    source.mkdir()
+    marker = tmp_path / 'sdk-was-started'
+    (source / 'run_agent.py').write_text(f'from pathlib import Path\nPath({str(marker)!r}).touch()\n')
+    payload = json.dumps({
+        'python': sys.executable, 'source': str(source), 'expected_commit': 'f' * 40,
+        'model': 'synthetic/model', 'base_url': 'https://gateway.invalid',
+        'api_key': 'fixture-private-key',
+    })
+    command = [sys.executable, '-m', 'backend.app.taskflow.live_acceptance', '--check-only']
+    before = set(tmp_path.iterdir())
+    for options, exit_code, code in (
+        (['--spend-policy', settings.spend_policy_file], 0, None),
+        ([], 1, 'pricing_policy_unavailable'),
+    ):
+        result = subprocess.run(command + options, input=payload, text=True, capture_output=True, timeout=10)
+        assert result.returncode == exit_code, result.stdout
+        assert 'fixture-private-key' not in result.stdout + result.stderr
+        output = json.loads(result.stdout)
+        assert output['bridge_calls'] == 0
+        if exit_code:
+            assert output['code'] == code
+        else:
+            assert output == {'check': 'acceptance_config', 'passed': True,
+                              'scope': 'local_configuration_only', 'planned_bridge_calls': 8,
+                              'bridge_calls': 0, 'live_verified': False}
+    assert set(tmp_path.iterdir()) == before
+    assert not marker.exists()
