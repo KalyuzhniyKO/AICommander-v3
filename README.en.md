@@ -59,6 +59,9 @@ Hermes taskflow v2 provides [live-tested planning artifacts](docs/HERMES_TASKFLO
 | Read-only QA/Git diff viewer | [EN](docs/LOCAL_REVIEW_PANEL.en.md) | [RU](docs/LOCAL_REVIEW_PANEL.md) |
 
 ## Local test bootstrap
+
+For Fedora Workstation 45, Ubuntu 24.04 and Zorin 18.x, see the [Linux installation and user-service runbook](docs/LINUX_INSTALL.md) (Russian).
+
 Python **3.11–3.14**; Linux/macOS (3.14 also covered by macOS ARM64 CI):
 
 ```bash

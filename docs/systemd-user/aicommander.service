@@ -1,0 +1,18 @@
+[Unit]
+Description=AICommander v3 local panel
+
+[Service]
+Type=exec
+WorkingDirectory=%h/.local/share/aicommander
+Environment=PYTHONUNBUFFERED=1
+Environment="DATABASE_URL=sqlite:///%S/aicommander/app.db"
+EnvironmentFile=%E/aicommander/panel.env
+StateDirectory=aicommander
+StateDirectoryMode=0700
+UMask=0077
+ExecStart="%h/.local/share/aicommander/.venv/bin/python" -m backend.app.main
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=default.target

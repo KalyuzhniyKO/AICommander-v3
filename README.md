@@ -71,6 +71,8 @@ PR #62 подключает [runtime-контроль расходов](docs/RUN
 
 ## Локальный запуск базовой версии
 
+Для Fedora Workstation 45, Ubuntu 24.04 и Zorin 18.x см. [установку, preflight и systemd --user](docs/LINUX_INSTALL.md).
+
 Python **3.11–3.14**. Версия Python 3.14 проверяется в CI на Linux/Windows и на macOS ARM64 (включая Chromium). Для MacBook Air M4 с установленным Python 3.14 используйте `python3 -m venv .venv` — установка 3.13 отдельно не требуется. Команды для Linux/macOS:
 
 ```bash
