@@ -7,6 +7,7 @@ from ..execution import ExecutionError, OfflineExecutor
 from ..execution.executor import _within
 from ..qa import python_commands
 from .delivery import LocalDeliveryPlan, run_delivery
+from .review import review_context, verify_review
 from .workflow import LocalQaSession, LocalTask, _decode, _read, verify_bundle
 
 
@@ -22,8 +23,24 @@ def main(argv=None):
     check = sub.add_parser('verify', help='Проверить целостность пакета, не разрешение на PR')
     check.add_argument('--root', required=True)
     check.add_argument('--bundle', required=True)
+    context = sub.add_parser('review-context', help='Получить привязку к проверенному пакету QA')
+    receipt = sub.add_parser('review-verify', help='Проверить письменный вердикт, не право на публикацию')
+    for command in (context, receipt):
+        command.add_argument('--root', required=True)
+        command.add_argument('--bundle', required=True)
+        command.add_argument('--manifest-sha256', required=True)
+    receipt.add_argument('--receipt', required=True)
     args = parser.parse_args(argv)
     try:
+        if args.action in ('review-context', 'review-verify'):
+            bundle, root = Path(args.bundle), Path(args.root)
+            options = dict(allowed_root=root, expected_manifest_sha256=args.manifest_sha256)
+            if args.action == 'review-context':
+                print(json.dumps(review_context(bundle, **options), ensure_ascii=True))
+                return 0
+            value = verify_review(bundle, Path(args.receipt), **options)
+            print(json.dumps(value, ensure_ascii=True))
+            return 0 if value['verdict'] == 'approved' else 1
         if args.action == 'verify':
             value = verify_bundle(Path(args.bundle), allowed_root=Path(args.root))
             print(json.dumps(value, ensure_ascii=True))
