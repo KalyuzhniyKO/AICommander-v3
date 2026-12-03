@@ -16,6 +16,16 @@ Required options: --allow-inference, --workspace (new absolute directory), and
 stdin JSON, never argv. No working .env is loaded. Fixtures cannot establish live
 pricing. Paid routes additionally require an explicitly authorized total
 --approved-micro-usd ceiling, default zero; existing scope approval APIs are used.
+Before the first dispatch, the CLI checks capacity for all eight reservations at
+the verified per-call cost and token caps. Insufficient money, request quota, or
+token quota produces a corresponding `acceptance_*` code with zero bridge calls.
+Per-step spending and policy validity checks still apply.
+
+Before a live run, use `--check-only --spend-policy /absolute/path.json` with the
+same stdin JSON and no `--workspace`. It checks local configuration and verified
+policy for the planned calls without SDK execution, network requests or persistent
+database writes. `live_verified: false` means provider availability, actual
+account quota and installed SDK compatibility still need live verification.
 
 Private workspace/DB permissions are 0700/0600. Evidence survives success/failure.
 Do not create another DB to bypass unresolved unknown operations. The harness never
