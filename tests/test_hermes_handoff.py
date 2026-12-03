@@ -49,7 +49,7 @@ def test_passing_qa_and_exact_diff_receipt_replay(planned, setup):
     assert [check['exit_code'] for check in report['checks']] == [0, 0, 0]
     diff = (result.qa.bundle / 'changes.diff').read_bytes()
     assert b'+VALUE = 2' in diff
-    assert pin.approval_reason in (result.qa.bundle / 'requirements.md').read_text()
+    assert pin.approval_reason in (result.qa.bundle / 'requirements.md').read_text(encoding='utf-8')
     binding = handoff.review(result)
     assert binding['diff_sha256'] == sha256(diff).hexdigest()
     receipt = setup[2] / 'statement.json'
