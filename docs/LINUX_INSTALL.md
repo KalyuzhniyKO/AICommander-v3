@@ -148,7 +148,8 @@ systemctl --user is-active aicommander.service
 `StateDirectory` без подключённых провайдеров, настроек маршрутов и прежних
 данных. Перед первым запуском настройте локальную защиту Dashboard согласно
 документации OmniRoute. После этого `systemctl --user start omniroute.service`
-запускает gateway на loopback. Проверка состояния слушателя через
+запускает gateway на loopback. Dashboard можно открыть вручную в локальном
+браузере. Проверка службы и слушателя через
 `systemctl --user is-active omniroute.service` и `ss -ltn` не требует запроса
 к модели. Автозапуск через `systemctl --user enable` имеет смысл после проверки
 юнитов в сессии. Приёмка запуска после перезагрузки выполняется отдельно.
