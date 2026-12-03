@@ -65,3 +65,34 @@ claims and states remain unchanged.
 synthetic fixture processes. Their worktrees were explicitly removed afterwards;
 they do not prove current source or live Zorin/model acceptance.
 [Validation summary](qa-local-run.json).
+
+## Rehearsing QA repair
+
+Run `python -m backend.app.localrun.demo --scenario repairing --root /absolute/workspace/repair-demo --python /absolute/approved/python`
+to see a red pytest result and then a green result in separate worktrees. The
+`deliver` CLI accepts the same flags as `run`, with a JSON document shaped as
+`{"revisions": [<run document>, ...]}`. It applies one to three complete,
+preapproved revisions with identical task requirements, constraints and paths,
+stopping at the first verified handoff or a terminal result. Only a normal
+pytest failure (exit 1), with every other check passing and fresh evidence,
+can advance to another revision. Each attempt is bound to the same base HEAD.
+
+This is an offline trusted-fixture workflow, not automatic model-generated
+repair, independent code review, or permission to publish anything.
+
+## Offline reviewer statement
+
+Use the manifest SHA-256 from the original trusted `run` or `deliver` output.
+The reviewer reads the actual bundle files. Produce the binding using
+`python -m backend.app.localrun review-context --root ROOT --bundle BUNDLE
+--manifest-sha256 SHA`. In a separate JSON file under ROOT (not inside BUNDLE),
+the reviewer records `schema_version: 1`, the returned JSON as `binding`,
+`reviewer`, `verdict` (`approved`, `changes_requested` or `rejected`), and a
+nonempty `rationale`. Do not put credentials in the receipt.
+
+Validate using the same flags with `review-verify --receipt RECEIPT`. Exit 0
+means a structurally valid approval statement for those exact saved artifacts;
+1 is a valid non-approval and 2 is invalid input, tampered or different evidence,
+or a non-passing bundle. No receipt authenticates the reviewer, proves reviewer
+independence or current worktree state, or grants owner approval, PR or merge
+readiness. This command does not contact a reviewer or publish anything.

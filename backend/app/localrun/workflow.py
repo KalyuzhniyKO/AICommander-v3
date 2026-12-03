@@ -295,7 +295,7 @@ class LocalQaSession:
         except (ExecutionError, OSError, KeyError):
             return False
 
-    def run(self, task: LocalTask, *, cancel: threading.Event | None = None):
+    def run(self, task: LocalTask, *, cancel: threading.Event | None = None, expected_base: str | None = None):
         if type(task) is not LocalTask or self.executor.redact(task.task_id) != task.task_id:
             raise ExecutionError('Use a validated task without credentials in its identifier')
         if not self._lock.acquire(blocking=False):
@@ -305,7 +305,8 @@ class LocalQaSession:
             cancel = cancel or threading.Event()
             if cancel.is_set():
                 raise ExecutionError('Local workflow cancelled before setup')
-            workspace = self.executor.create(task.task_id)
+            workspace = (self.executor.create(task.task_id) if expected_base is None else
+                         self.executor.create(task.task_id, expected_base=expected_base))
             for edit in task.edits:
                 if cancel.is_set():
                     break
