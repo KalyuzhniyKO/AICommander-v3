@@ -53,7 +53,8 @@ def _retryable(report):
     )
 
 
-def run_delivery(session: LocalQaSession, plan: LocalDeliveryPlan, *, cancel=None):
+def run_delivery(session: LocalQaSession, plan: LocalDeliveryPlan, *, cancel=None,
+                 select_revision=None, proves_failure=None):
     """Try approved revisions against the same HEAD, preserving each QA artifact.
 
     This transports no model messages, creates no new edits or review verdict,
@@ -64,11 +65,17 @@ def run_delivery(session: LocalQaSession, plan: LocalDeliveryPlan, *, cancel=Non
     cancel = cancel or threading.Event()
     attempts = []
     expected_base = None
+    feedback = None
     for task in plan.revisions:
         if cancel.is_set():
             return LocalDeliveryResult('cancelled', tuple(attempts))
         if expected_base is not None and not session.is_current(attempts[-1]):
             return LocalDeliveryResult('stale', tuple(attempts))
+        if select_revision is not None:
+            if select_revision(len(attempts), feedback) != task:
+                return LocalDeliveryResult('unapproved_revision', tuple(attempts))
+            if cancel.is_set():
+                return LocalDeliveryResult('cancelled', tuple(attempts))
         try:
             result = session.run(task, cancel=cancel, expected_base=expected_base)
         except SourceBaseChanged:
@@ -83,6 +90,7 @@ def run_delivery(session: LocalQaSession, plan: LocalDeliveryPlan, *, cancel=Non
             return LocalDeliveryResult(result.state, tuple(attempts))
         _, _, report = _load_bundle(result.bundle, allowed_root=session.evidence,
                                     expected_manifest_sha256=result.manifest_sha256)
-        if not _retryable(report):
+        if not _retryable(report) or (proves_failure is not None and not proves_failure(report)):
             return LocalDeliveryResult('qa_blocked', tuple(attempts))
+        feedback = result.manifest_sha256, report
     return LocalDeliveryResult('repair_exhausted', tuple(attempts))

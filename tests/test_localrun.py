@@ -501,3 +501,52 @@ def test_delivery_preserves_first_evidence_if_source_head_changes(setup, monkeyp
     assert result.state == 'stale'
     assert len(result.attempts) == 1
     assert len(list(setup[2].iterdir())) == 1
+
+
+@pytest.mark.parametrize(('scenario', 'state', 'attempts', 'developer_calls'), [
+    ('repair', 'reviewed', 2, 2),
+    ('exhausted', 'repair_exhausted', 3, 3),
+    ('infrastructure', 'qa_blocked', 1, 1),
+    ('cancelled', 'cancelled', 0, 1),
+    ('unapproved', 'unapproved_revision', 0, 1),
+    ('diff-mismatch', 'evidence_mismatch', 2, 2),
+    ('review-mismatch', 'review_blocked', 2, 2),
+    ('manual', 'reviewed', 2, 2),
+])
+def test_turnkey_role_cycle_cli(tmp_path, direct_python, scenario, state, attempts, developer_calls):
+    root = tmp_path / 'turnkey'
+    run = subprocess.run([sys.executable, '-m', 'backend.app.localrun', 'turnkey',
+                          '--root', str(root), '--python', direct_python, '--scenario', scenario],
+                         capture_output=True, text=True, timeout=60)
+    result = json.loads(run.stdout)
+    assert run.returncode == (0 if scenario == 'repair' else 1)
+    assert result['state'] == state
+    assert result['decision'] == ('awaiting_owner' if scenario == 'repair' else 'manual_required')
+    assert len(result['attempts']) == attempts
+    assert len(result['developer']) == developer_calls
+    assert result['ready_for_pr'] is result['ready_for_merge'] is False
+    assert git(root / 'source', 'status', '--porcelain') == ''
+    assert len(git(root / 'source', 'worktree', 'list').splitlines()) == 1 + attempts
+
+    if attempts:
+        first = result['attempts'][0]
+        report = json.loads((root / first['bundle'] / 'qa-report.json').read_text())
+        assert report['checks'][0]['exit_code'] == (2 if scenario == 'infrastructure' else 1)
+    for index, developer in enumerate(result['developer'][1:], start=1):
+        feedback = developer['qa_feedback']
+        assert feedback['manifest_sha256'] == result['attempts'][index - 1]['manifest_sha256']
+        assert feedback['criterion'] == result['analyst']['criterion']
+        assert 'FAILED test_inventory.py::test_receive' in feedback['stdout']
+    if state == 'reviewed':
+        review = result['review']
+        assert review['verdict'] == ('approved' if scenario == 'repair' else 'changes_requested')
+        assert review['integrity_valid'] and not review['reviewer_authenticated']
+        final = result['attempts'][-1]
+        assert review['binding']['manifest_sha256'] == final['manifest_sha256']
+        for field, filename in (('requirements_sha256', 'requirements.md'),
+                                ('diff_sha256', 'changes.diff'),
+                                ('qa_report_sha256', 'qa-report.json')):
+            assert review['binding'][field] == hashlib.sha256(
+                (root / final['bundle'] / filename).read_bytes()).hexdigest()
+    else:
+        assert 'review' not in result

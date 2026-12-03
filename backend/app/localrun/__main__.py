@@ -8,6 +8,7 @@ from ..execution.executor import _within
 from ..qa import python_commands
 from .delivery import LocalDeliveryPlan, run_delivery
 from .review import review_context, verify_review
+from .turnkey import SCENARIOS, run_turnkey
 from .workflow import LocalQaSession, LocalTask, _decode, _read, verify_bundle
 
 
@@ -30,8 +31,16 @@ def main(argv=None):
         command.add_argument('--bundle', required=True)
         command.add_argument('--manifest-sha256', required=True)
     receipt.add_argument('--receipt', required=True)
+    turnkey = sub.add_parser('turnkey', help='Синтетический цикл ролей с QA и связанным вердиктом')
+    turnkey.add_argument('--root', required=True, help='Новый каталог с существующим родителем')
+    turnkey.add_argument('--python', required=True, help='Доверенный interpreter с pytest и Django')
+    turnkey.add_argument('--scenario', choices=SCENARIOS, default='repair')
     args = parser.parse_args(argv)
     try:
+        if args.action == 'turnkey':
+            value = run_turnkey(Path(args.root), args.python, args.scenario)
+            print(json.dumps(value, ensure_ascii=True))
+            return 0 if value['decision'] == 'awaiting_owner' else 1
         if args.action in ('review-context', 'review-verify'):
             bundle, root = Path(args.bundle), Path(args.root)
             options = dict(allowed_root=root, expected_manifest_sha256=args.manifest_sha256)

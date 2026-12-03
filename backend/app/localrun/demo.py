@@ -16,9 +16,7 @@ from .delivery import LocalDeliveryPlan, run_delivery
 from .workflow import LocalQaSession, LocalTask, TextEdit
 
 
-def run_demo(root: Path, python: str, *, scenario: str = 'passing'):
-    if scenario not in ('passing', 'failing', 'repairing'):
-        raise ExecutionError('Unknown synthetic scenario')
+def synthetic_session(root: Path, python: str, *, collection_error: bool = False):
     root = Path(root).absolute()
     _no_links(root)
     git = shutil.which('git')
@@ -34,6 +32,8 @@ def run_demo(root: Path, python: str, *, scenario: str = 'passing'):
         '.gitignore': '__pycache__/\n.pytest_cache/\n',
         'qa_settings.py': "SECRET_KEY='synthetic-demo-only'\nINSTALLED_APPS=[]\nDATABASES={'default':{'ENGINE':'django.db.backends.sqlite3','NAME':':memory:'}}\n",
     }
+    if collection_error:
+        files['test_inventory.py'] = 'import fixture_dependency_that_does_not_exist\n'
     for name, content in files.items(): (source / name).write_text(content, encoding='utf-8')
     for args in (('init','-b','main'), ('config','user.name','AICommander Synthetic Fixture'),
                  ('config','user.email','fixture@example.invalid'), ('add','.'),
@@ -45,7 +45,13 @@ def run_demo(root: Path, python: str, *, scenario: str = 'passing'):
             raise ExecutionError('Synthetic repository bootstrap failed')
     executor = OfflineExecutor(allowed_root=root, repository=source, pool=root / 'worktrees',
                                commands=python_commands(python, django_settings='qa_settings'))
-    session = LocalQaSession(executor, django=True, evidence_directory=evidence)
+    return LocalQaSession(executor, django=True, evidence_directory=evidence)
+
+
+def run_demo(root: Path, python: str, *, scenario: str = 'passing'):
+    if scenario not in ('passing', 'failing', 'repairing'):
+        raise ExecutionError('Unknown synthetic scenario')
+    session = synthetic_session(root, python)
     body = '    return stock + quantity\n' if scenario == 'passing' else '    return stock + quantity + 1\n'
     task = LocalTask('receive-demo', 'receive(5, 3) должен возвращать 8.',
         'Только синтетический пример. Это не warehouse_config, не Codex CLI и не OS sandbox. '
