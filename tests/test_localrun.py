@@ -414,3 +414,90 @@ def test_example_bundles_remain_valid_with_autocrlf_checkout(tmp_path):
     for name in ('passing','failing'):
         assert verify_bundle(examples / name, allowed_root=examples)['integrity_valid']
     git(source, 'worktree','remove','--force',str(checkout))
+
+
+
+def delivery_args(setup, revisions):
+    root, source, evidence, python = setup
+    plan = root / 'delivery.json'
+    plan.write_text(json.dumps({'revisions': [
+        {'task_id': t.task_id, 'requirements': t.requirements, 'risks': t.risks,
+         'edits': [{'path': e.path, 'content': e.content} for e in t.edits]}
+        for t in revisions
+    ]}), encoding='utf-8')
+    return ['deliver', '--root', str(root), '--repository', str(source),
+            '--pool', str(root / 'pool'), '--evidence', str(evidence),
+            '--plan', str(plan), '--python', python]
+
+
+def test_delivery_real_cli_red_green_independent_review_handoff(setup, capsys):
+    root, source, evidence, _ = setup
+    old_head = git(source, 'rev-parse', 'HEAD')
+    assert main(delivery_args(setup, [task(3), task(2), task(4)])) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result['state'] == 'awaiting_review'
+    assert result['independent_review'] == 'required'
+    assert not result['ready_for_pr'] and not result['ready_for_merge']
+    assert [a['state'] for a in result['attempts']] == ['qa_failed', 'awaiting_review']
+    assert len({a['workspace_id'] for a in result['attempts']}) == 2
+    for a, code in zip(result['attempts'], (1, 0)):
+        bundle = root / a['bundle']
+        manifest = verify_bundle(bundle, allowed_root=evidence,
+                                 expected_manifest_sha256=a['manifest_sha256'])['manifest']
+        report = json.loads((bundle / 'qa-report.json').read_text(encoding='utf-8'))
+        assert manifest['base_commit'] == old_head.strip()
+        assert report['checks'][0]['exit_code'] == code
+        assert not manifest['developer_agent_executed']
+    assert git(source, 'status', '--porcelain') == ''
+    assert git(source, 'rev-parse', 'HEAD') == old_head
+
+
+def test_delivery_stops_after_three_verified_failures(setup, capsys):
+    assert main(delivery_args(setup, [task(3), task(4), task(5)])) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result['state'] == 'repair_exhausted'
+    assert [a['state'] for a in result['attempts']] == ['qa_failed'] * 3
+
+
+@pytest.mark.parametrize('edits', [
+    [task(2), task(2)],
+    [task(3, extra=False), task(2)],
+    [task(3), task(2), task(4), task(5)],
+])
+def test_delivery_rejects_invalid_revisions_before_any_worktree(setup, capsys, edits):
+    assert main(delivery_args(setup, edits)) == 2
+    assert json.loads(capsys.readouterr().out)['error'] == 'local_workflow_failed'
+    assert len(list(setup[2].iterdir())) == 0
+
+
+def test_delivery_will_not_retry_pytest_collection_failure(setup, capsys):
+    # A malformed test file makes pytest exit 2; an implementation revision must not
+    # hide this failure or silently bypass the broken validation environment.
+    source = setup[1]
+    (source / 'test_sample.py').write_text('def (: invalid\n', encoding='utf-8')
+    git(source, 'add', 'test_sample.py')
+    git(source, 'commit', '-m', 'broken test fixture')
+    assert main(delivery_args(setup, [task(3), task(2)])) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result['state'] == 'qa_blocked'
+    assert len(result['attempts']) == 1
+    report = json.loads((setup[0] / result['attempts'][0]['bundle'] / 'qa-report.json').read_text(encoding='utf-8'))
+    assert report['checks'][0]['exit_code'] == 2
+
+
+def test_delivery_preserves_first_evidence_if_source_head_changes(setup, monkeypatch):
+    from backend.app.localrun.delivery import LocalDeliveryPlan, run_delivery
+
+    _, session = manager(setup)
+    original = session.run
+
+    def advance_main(*args, **kwargs):
+        result = original(*args, **kwargs)
+        git(setup[1], 'commit', '--allow-empty', '-m', 'new owner revision')
+        return result
+
+    monkeypatch.setattr(session, 'run', advance_main)
+    result = run_delivery(session, LocalDeliveryPlan((task(3), task(2))))
+    assert result.state == 'stale'
+    assert len(result.attempts) == 1
+    assert len(list(setup[2].iterdir())) == 1

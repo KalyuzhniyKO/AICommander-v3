@@ -65,3 +65,17 @@ claims and states remain unchanged.
 synthetic fixture processes. Their worktrees were explicitly removed afterwards;
 they do not prove current source or live Zorin/model acceptance.
 [Validation summary](qa-local-run.json).
+
+## Rehearsing QA repair
+
+Run `python -m backend.app.localrun.demo --scenario repairing --root /absolute/workspace/repair-demo --python /absolute/approved/python`
+to see a red pytest result and then a green result in separate worktrees. The
+`deliver` CLI accepts the same flags as `run`, with a JSON document shaped as
+`{"revisions": [<run document>, ...]}`. It applies one to three complete,
+preapproved revisions with identical task requirements, constraints and paths,
+stopping at the first verified handoff or a terminal result. Only a normal
+pytest failure (exit 1), with every other check passing and fresh evidence,
+can advance to another revision. Each attempt is bound to the same base HEAD.
+
+This is an offline trusted-fixture workflow, not automatic model-generated
+repair, independent code review, or permission to publish anything.
