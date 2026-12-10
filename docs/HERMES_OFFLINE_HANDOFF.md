@@ -32,5 +32,7 @@
 QA и отдельное заявление о ревью относятся к сохранённому diff.
 
 Проверка на Zorin: `python -m pytest -q tests/test_hermes_handoff.py`.
-PR #68 с `--check-only` отсутствует в базе PR #71. Для совместной проверки
-потребуется отдельная интеграционная сборка с PR #68.
+[Интеграционный тест](OFFLINE_PILOT_INTEGRATION.md) в #74 уже проверяет
+передачу плана вместе с бюджетным контролем из #68.
+
+[English integration guide](OFFLINE_PILOT_INTEGRATION.en.md)

@@ -1,20 +1,24 @@
 """The live acceptance harness is tested with fixtures; these are not live evidence."""
 from contextlib import closing
+from hashlib import sha256
 import json
 import os
-import time
-from hashlib import sha256
-from backend.app.config import Settings
-from backend.app.providers.omniroute import OmniRouteConfig
-from backend.app.storage.db import connect
-from backend.app.taskflow.ports import UncertainOperation
+from pathlib import Path
 import subprocess
 import sys
+import time
 
 import pytest
 
-from backend.app.taskflow.live_acceptance import run_acceptance
+from backend.app.budgets.runtime import SpendDenied
+from backend.app.config import Settings
+from backend.app.providers.omniroute import OmniRouteConfig
+from backend.app.storage.db import connect
+from backend.app.taskflow.live_acceptance import check_configuration, run_acceptance
+from backend.app.taskflow.ports import UncertainOperation
+from backend.app.taskflow.service import FlowError
 from test_hermes_taskflow import FixtureRPC, fixture_director
+
 
 @pytest.fixture
 def settings(tmp_path):
@@ -103,7 +107,6 @@ def test_unknown_stops_once_and_retains_financial_evidence(tmp_path, settings):
 
 
 def test_unverified_price_never_becomes_free(tmp_path, settings):
-    from pathlib import Path
     p=Path(settings.spend_policy_file);doc=json.loads(p.read_text());doc['routes'][0]['tariff']=None;p.write_text(json.dumps(doc))
     rpc=FixtureRPC()
     with pytest.raises(Exception,match='pricing_unknown'):
@@ -112,7 +115,6 @@ def test_unverified_price_never_becomes_free(tmp_path, settings):
 
 
 def paid_policy(settings):
-    from pathlib import Path
     p=Path(settings.spend_policy_file);doc=json.loads(p.read_text())
     doc.update(global_ceiling_micro_usd=10000,project_ceiling_micro_usd=10000,task_ceiling_micro_usd=10000)
     doc['routes'][0]['tariff']={'input_micro_usd_per_million':0,'output_micro_usd_per_million':0,'request_micro_usd':10}
@@ -121,7 +123,7 @@ def paid_policy(settings):
 
 def test_paid_route_requires_explicit_ceiling_before_dispatch(tmp_path,settings):
     paid_policy(settings);rpc=FixtureRPC()
-    with pytest.raises(ValueError,match='Explicit paid budget required'):
+    with pytest.raises(SpendDenied, match='paid_approval_required'):
         run_acceptance(fixture_director(rpc),tmp_path,settings)
     assert rpc.calls==[]
 
@@ -144,21 +146,23 @@ def test_paid_ceiling_is_shared_across_chains_and_unknown_cost_stays_null(tmp_pa
     ('policy_override', 'approved', 'expected'),
     [
         ({}, 79, 'acceptance_budget_insufficient'),
+        ({'period_seconds': 1}, 80, 'acceptance_time_limit'),
+        ({'period_seconds': 8 * 60 - 1}, 80, 'acceptance_time_limit'),
         ({'task_ceiling_micro_usd': 79}, 80, 'server_ceiling_exceeded'),
         ({'max_requests': 7}, 80, 'acceptance_request_limit'),
         ({'max_total_tokens': 8 * (65536 + 256) - 1}, 80, 'acceptance_token_limit'),
     ],
 )
 def test_insufficient_whole_run_capacity_never_dispatches(tmp_path, settings, policy_override, approved, expected):
-    from pathlib import Path
-    from backend.app.budgets.runtime import SpendDenied
-
     paid_policy(settings)
     path = Path(settings.spend_policy_file)
     doc = json.loads(path.read_text())
     doc.update(policy_override)
     path.write_text(json.dumps(doc))
     rpc = FixtureRPC()
+    with pytest.raises(SpendDenied, match=expected):
+        check_configuration(fixture_director(rpc), settings, approved_micro_usd=approved)
+    assert not (tmp_path / 'acceptance.sqlite3').exists()
     with pytest.raises(SpendDenied, match=expected):
         run_acceptance(fixture_director(rpc), tmp_path, settings, approved_micro_usd=approved)
     assert rpc.calls == []
@@ -197,3 +201,69 @@ def test_check_only_cli_validates_locally_without_an_sdk_launch_or_database(tmp_
                               'bridge_calls': 0, 'live_verified': False}
     assert set(tmp_path.iterdir()) == before
     assert not marker.exists()
+
+
+def test_policy_must_cover_all_eight_timeouts(tmp_path, settings, monkeypatch):
+    path = Path(settings.spend_policy_file)
+    doc = json.loads(path.read_text())
+    now = doc['verified_at_ms'] + 1000
+    monkeypatch.setattr(time, 'time_ns', lambda: now * 1_000_000)
+    doc.update(period_seconds=480, valid_until_ms=now + 480_000)
+    path.write_text(json.dumps(doc))
+    rpc = FixtureRPC()
+    check_configuration(fixture_director(rpc), settings)
+    doc['valid_until_ms'] -= 1
+    path.write_text(json.dumps(doc))
+    with pytest.raises(SpendDenied, match='pricing_evidence_expiring'):
+        check_configuration(fixture_director(rpc), settings)
+    with pytest.raises(SpendDenied, match='pricing_evidence_expiring'):
+        run_acceptance(fixture_director(rpc), tmp_path, settings)
+    assert rpc.calls == []
+
+
+@pytest.mark.parametrize(('step', 'field', 'value'), [
+    (1, 'cost', '0.000011'), (8, 'cost', '0.000011'),
+    (8, 'prompt_tokens', 65537), (8, 'completion_tokens', 257),
+])
+def test_overrun_stops_even_on_last_step(tmp_path, settings, step, field, value):
+    paid_policy(settings)
+    path = Path(settings.spend_policy_file)
+    doc = json.loads(path.read_text())
+    doc['routes'][0]['reported_cost_unit'] = 'usd'
+    path.write_text(json.dumps(doc))
+
+    class MeteredRPC(FixtureRPC):
+        def __call__(self, *args):
+            response = super().__call__(*args)
+            response['usage'] = dict(prompt_tokens=100, completion_tokens=12, cost='0.000010')
+            if len(self.calls) == step:
+                response['usage'][field] = value
+            return response
+
+    rpc = MeteredRPC()
+    events = []
+    with pytest.raises(SpendDenied, match='usage_overrun'):
+        run_acceptance(fixture_director(rpc), tmp_path, settings, events.append, approved_micro_usd=80)
+    assert len(rpc.calls) == step
+    assert all(event['check'] != 'max_steps' for event in events)
+    with closing(connect(tmp_path / 'acceptance.sqlite3')) as conn:
+        assert conn.execute("SELECT overrun FROM budget_accounts WHERE id='runtime.global'").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM spend_permissions WHERE state='completed'").fetchone()[0] == step
+
+
+def test_valid_policy_replacement_cannot_change_a_running_chain(tmp_path, settings):
+    path = Path(settings.spend_policy_file)
+
+    class ReplacePolicyRPC(FixtureRPC):
+        def __call__(self, *args):
+            response = super().__call__(*args)
+            doc = json.loads(path.read_text())
+            doc['max_requests'] = 9
+            path.write_text(json.dumps(doc))
+            return response
+
+    rpc = ReplacePolicyRPC()
+    with pytest.raises(FlowError) as error:
+        run_acceptance(fixture_director(rpc), tmp_path, settings)
+    assert error.value.code == 'server_policy_changed'
+    assert len(rpc.calls) == 1

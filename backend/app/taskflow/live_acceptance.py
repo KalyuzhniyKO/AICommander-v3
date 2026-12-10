@@ -64,12 +64,26 @@ def _verified_route(runtime, director):
     return policy, route
 
 
-def _check_capacity(policy, route, approved_micro_usd):
+class _AcceptanceSpend(RuntimeSpend):
+    """Keep the same verified policy for every reservation and one-shot claim."""
+
+    def __init__(self, conn, settings, policy_hash):
+        super().__init__(conn, settings)
+        self.policy_hash = policy_hash
+
+    def route(self, provider, model, role, base_url):
+        policy, route = super().route(provider, model, role, base_url)
+        if policy.fingerprint != self.policy_hash:
+            raise SpendDenied('server_policy_changed')
+        return policy, route
+
+
+def _check_capacity(policy, route, approved_micro_usd, *, now_ms):
     # Each call reserves the verified maximum, not an estimate of likely usage.
     # Require enough room for the whole synthetic acceptance before spending any.
     quote = route.tariff.quote(route.max_input_tokens, route.max_output_tokens)
     if quote and not approved_micro_usd:
-        raise ValueError('Explicit paid budget required')
+        raise SpendDenied('paid_approval_required')
     if MAX_CALLS * quote > approved_micro_usd:
         raise SpendDenied('acceptance_budget_insufficient')
     if quote and any(approved_micro_usd > policy.ceiling(scope) for scope in ('global', 'project', 'task')):
@@ -78,6 +92,12 @@ def _check_capacity(policy, route, approved_micro_usd):
         raise SpendDenied('acceptance_request_limit')
     if policy.max_total_tokens < MAX_CALLS * (route.max_input_tokens + route.max_output_tokens):
         raise SpendDenied('acceptance_token_limit')
+    # Use the same timeout as the ledger, even if the SDK runs faster.
+    duration = MAX_CALLS * route.timeout_seconds
+    if policy.period_seconds < duration:
+        raise SpendDenied('acceptance_time_limit')
+    if policy.valid_until_ms < now_ms + duration * 1000:
+        raise SpendDenied('pricing_evidence_expiring')
 
 
 def check_configuration(director, settings, *, approved_micro_usd=0):
@@ -86,8 +106,9 @@ def check_configuration(director, settings, *, approved_micro_usd=0):
     # Route and capacity checks are local. Use an in-memory ledger so this
     # inspection cannot create or modify a persistent task or approval.
     with closing(sqlite3.connect(':memory:')) as conn:
-        policy, route = _verified_route(RuntimeSpend(conn, settings), director)
-        _check_capacity(policy, route, approved_micro_usd)
+        runtime = RuntimeSpend(conn, settings)
+        policy, route = _verified_route(runtime, director)
+        _check_capacity(policy, route, approved_micro_usd, now_ms=runtime.clock())
     return policy
 
 
@@ -107,11 +128,9 @@ def run_acceptance(director, root, settings, emit=lambda event: None, *, approve
     preflight_policy = check_configuration(director, settings, approved_micro_usd=approved_micro_usd)
 
     def bind(conn, task_id):
-        runtime = RuntimeSpend(conn, settings)
+        runtime = _AcceptanceSpend(conn, settings, preflight_policy.fingerprint)
         director.spending = runtime
         policy, route = _verified_route(runtime, director)
-        if policy.fingerprint != preflight_policy.fingerprint:
-            raise SpendDenied('server_policy_changed')
         if route.tariff.quote(route.max_input_tokens, route.max_output_tokens) > 0:
             for scope in ('global', 'project', 'task'):
                 account = next(a for a in runtime.status(task_id)['accounts'] if a['scope'] == scope)
@@ -121,6 +140,15 @@ def run_acceptance(director, root, settings, emit=lambda event: None, *, approve
                     allow_paid=True, reference=route.reference, expected_revision=account['revision'],
                     approval_id=uuid4().hex, actor='acceptance-cli-owner', expected_policy_sha256=policy.fingerprint)
         return runtime
+
+    def checked_step(flow, runtime, run_id, command):
+        result = flow.apply(run_id, command)
+        # Every call is settled against the shared global account. There may
+        # be no next reservation to notice an overrun on the last response.
+        if runtime.ledger.report('runtime.global')['overrun']:
+            raise SpendDenied('usage_overrun')
+        return result
+
     def record(**event):
         events.append(event)
         emit(event)
@@ -128,7 +156,7 @@ def run_acceptance(director, root, settings, emit=lambda event: None, *, approve
         roles = ['analyst', 'architect', 'developer', 'reviewer'] if architect else ['analyst', 'developer', 'reviewer']
         with closing(connect(database)) as conn:
             task = Repository(conn).create_task(GOAL)
-            bind(conn, task['id'])
+            runtime = bind(conn, task['id'])
             flow = Taskflow(conn, director, mode='hermes')
             run = flow.create(task['id'], HermesCreateRun(idempotency_key='create', include_architect=architect, max_steps=len(roles)))
             run = flow.apply(run.run_id, Command(idempotency_key='start', expected_version=run.version, action='start'))
@@ -136,7 +164,7 @@ def run_acceptance(director, root, settings, emit=lambda event: None, *, approve
                 previous = run
                 command = Command(idempotency_key='step-'+role, expected_version=run.version, action='step')
                 started = time.monotonic()
-                run = flow.apply(run.run_id, command)
+                run = checked_step(flow, runtime, run.run_id, command)
                 record(check='role_step', architect=architect, role=role, status=run.status,
                        artifact_count=len(run.artifacts), duration_seconds=round(time.monotonic()-started, 3))
                 if len(run.artifacts) != len(previous.artifacts)+1 or run.artifacts[-1].role != role:
@@ -170,11 +198,12 @@ def run_acceptance(director, root, settings, emit=lambda event: None, *, approve
                code_executed=False, qa_verified=False)
     with closing(connect(database)) as conn:
         task = Repository(conn).create_task(GOAL)
-        bind(conn, task['id'])
+        runtime = bind(conn, task['id'])
         flow = Taskflow(conn, director, mode='hermes')
         run = flow.create(task['id'], HermesCreateRun(idempotency_key='limit-create', max_steps=1))
         run = flow.apply(run.run_id, Command(idempotency_key='limit-start', expected_version=run.version, action='start'))
-        run = flow.apply(run.run_id, Command(idempotency_key='limit-step', expected_version=run.version, action='step'))
+        command = Command(idempotency_key='limit-step', expected_version=run.version, action='step')
+        run = checked_step(flow, runtime, run.run_id, command)
         _require(run.status == 'blocked' and run.block_code == 'step_limit' and len(run.artifacts) == 1)
         try:
             flow.apply(run.run_id, Command(idempotency_key='limit-resume', expected_version=run.version, action='resume'))
