@@ -120,3 +120,29 @@ def test_invalidated_fixed_route_stops_next_role_even_after_successful_preflight
     with closing(connect(tmp_path / 'acceptance.sqlite3')) as conn:
         assert conn.execute('SELECT COUNT(*) FROM spend_permissions').fetchone()[0] == 1
         assert conn.execute('SELECT COUNT(*) FROM spend_approvals').fetchone()[0] == 0
+
+
+def test_attestation_withdrawn_after_reservation_blocks_claim(tmp_path, route_policy, monkeypatch):
+    """Revoke the route after prepare and payload validation, just before transport."""
+    from backend.app.budgets.runtime import RuntimeSpend
+
+    settings, policy = route_policy
+    rpc = FixtureRPC()
+    original_claim = RuntimeSpend.claim
+    observed = []
+
+    def revoke_then_claim(runtime, operation_id, **kwargs):
+        observed.append(runtime.permission(operation_id)['state'])
+        policy['routes'][0]['fixed_route_verified'] = False
+        Path(settings.spend_policy_file).write_text(json.dumps(policy), encoding='utf-8')
+        return original_claim(runtime, operation_id, **kwargs)
+
+    monkeypatch.setattr(RuntimeSpend, 'claim', revoke_then_claim)
+    with pytest.raises(AssertionError, match='Role did not complete'):
+        run_acceptance(fixture_director(rpc), tmp_path, settings)
+    assert observed == ['reserved']
+    assert rpc.calls == []
+    with closing(connect(tmp_path / 'acceptance.sqlite3')) as conn:
+        assert [r[0] for r in conn.execute('SELECT state FROM spend_permissions')] == ['released']
+        assert [r[0] for r in conn.execute('SELECT state FROM budget_requests')] == ['released'] * 3
+        assert conn.execute("SELECT COUNT(*) FROM spend_events WHERE code='provider_caps_unknown'").fetchone()[0] == 1

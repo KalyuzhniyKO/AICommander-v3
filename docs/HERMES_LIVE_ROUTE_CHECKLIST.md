@@ -44,6 +44,13 @@
    или новой БД. Live-включение только после отдельного подтверждения точного
    маршрута и условий теста. Отдельный ключ отзывается оператором после теста.
 
+### Сроки и остановка в интеграционной сборке #74
+
+При таймауте 60 секунд проверьте, что период бюджета и остаток срока
+политики покрывают минимум 480 секунд. Оставьте запас на локальные операции.
+После каждого ответа сверяйте зарегистрированный расход с резервом.
+Даже если получено восемь ответов, при `usage_overrun` приёмка не пройдена.
+
 ### Сверка кодов
 
 | Код | Что проверить |
@@ -51,7 +58,10 @@
 | `route_not_allowed` | Точная модель, endpoint и все четыре роли совпадают с политикой. |
 | `account_policy_mismatch` | Используется тот же ограниченный ключ, чей отпечаток зафиксирован в политике. |
 | `provider_caps_unknown` | Не подтверждены фиксированный upstream, категории оплаты или лимиты. |
-| `pricing_evidence_expiring` | Подтверждение истекает до окончания возможного запроса. |
+| `pricing_evidence_expiring` | Проверьте остаток срока действия политики на все восемь таймаутов. |
+| `acceptance_time_limit` | Период бюджета короче восьми таймаутов. |
+| `server_policy_changed` | Остановитесь и сверьте заменённую политику с исходной. |
+| `usage_overrun` | Сохраните журнал и сверьте стоимость и токены с подтверждёнными пределами. |
 | `operation_unknown` | Остановиться и сохранить evidence; фактический результат вызова неизвестен. |
 
 Независимая офлайн-проверка (не требует установленного Hermes или Zorin):
@@ -59,7 +69,9 @@
 Она проверяет отказ до вызова при неверной идентичности маршрута и при
 неподтверждённых фактах, отсутствие переключения на другой платный маршрут
 политики при неопределённом результате и отказ следующей роли при отзыве
-подтверждения. Она не моделирует скрытое поведение реального маршрутизатора.
+подтверждения. Отдельный тест отзывает подтверждение после резервирования,
+перед отправкой. Все три резерва освобождаются без обращения к транспорту.
+Проверка не моделирует скрытое поведение реального маршрутизатора.
 
 ## English operator summary
 
@@ -74,3 +86,11 @@ expect exit 0, zero bridge calls and `live_verified: false`. If anything is
 unverified, stop before inference. Preserve unknown-outcome evidence and do not
 retry or switch providers. Neither this checklist nor its tests authorizes a
 paid call or proves live billing, provider reachability, or code execution.
+
+On the updated #74 base, both the budget period and remaining policy lifetime
+must cover eight route timeouts (480 seconds at 60 seconds per call). Allow
+additional time for local work. Stop on `acceptance_time_limit`,
+`pricing_evidence_expiring` or `server_policy_changed`. Preserve the ledger
+and reconcile reported costs and tokens on `usage_overrun`, even on call eight.
+The offline claim test withdraws an attestation after reservation and verifies
+that all three reservations are released with zero transport calls.
