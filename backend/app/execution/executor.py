@@ -61,6 +61,10 @@ def relative_parts(relative_path: str):
     return relative.parts
 
 
+class SourceBaseChanged(ExecutionError):
+    """The trusted checkout moved between preapproved revisions."""
+
+
 class OfflineExecutor:
     """Session-scoped manager for disposable, trusted repositories only.
 
@@ -166,12 +170,14 @@ class OfflineExecutor:
             if actual != expected.resolve():
                 raise ExecutionError("Git repository points outside its primary checkout")
 
-    def create(self, task_id: str) -> Workspace:
+    def create(self, task_id: str, *, expected_base: str | None = None) -> Workspace:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", task_id):
             raise ExecutionError("Invalid task identifier")
         with self._exclusive():
             self._validate_repository()
             base = self._git(self.repository, "rev-parse", "HEAD").strip()
+            if expected_base is not None and base != expected_base:
+                raise SourceBaseChanged("Source HEAD changed before approved revision")
             tree = self._git(self.repository, "ls-tree", "-r", base)
             if any(line.startswith(("120000 ", "160000 ")) for line in tree.splitlines()):
                 raise ExecutionError("Symlinks and submodules are forbidden in the fixture")
