@@ -71,3 +71,15 @@ def test_rejects_shared_writable_scratch_and_symlinked_home(tmp_path, monkeypatc
     alias.symlink_to(tmp_path, target_is_directory=True)
     with pytest.raises(ExecutionError):
         request_choice(tmp_path / 'never-run', alias, tmp_path, 'fixed prompt')
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='Windows fail-closed path')
+def test_rejects_live_codex_on_windows_before_launch(tmp_path, monkeypatch):
+    from backend.app.localrun import codex_transport
+
+    for key in _BLOCKED_ENV:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(codex_transport, 'run_command',
+                        lambda *args, **kwargs: pytest.fail('unexpected Codex process'))
+    with pytest.raises(ExecutionError, match='requires POSIX directory ownership'):
+        request_choice(tmp_path / 'never-run', tmp_path, tmp_path, 'fixed prompt')

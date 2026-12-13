@@ -84,6 +84,8 @@ def request_choice(codex: Path, codex_home: Path, scratch: Path, prompt: str,
 
 
 def _check_private_directory(path: Path) -> None:
+    if os.name != "posix":
+        raise ExecutionError("The Codex pilot requires POSIX directory ownership checks")
     if not path.is_absolute():
         raise ExecutionError('Use absolute local directories for the pilot')
     _no_links(path)

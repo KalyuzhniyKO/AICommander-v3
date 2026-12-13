@@ -1,6 +1,7 @@
 """Review-only proposals; real Git fixture, stub model, no executable edit."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -10,7 +11,10 @@ import pytest
 from backend.app.execution import ExecutionError
 from backend.app.localrun import codex_proposal as proposal
 
-pytestmark = pytest.mark.skipif(not shutil.which('git'), reason='Git required')
+pytestmark = [
+    pytest.mark.skipif(not shutil.which('git'), reason='Git required'),
+    pytest.mark.skipif(os.name != 'posix', reason='Codex pilot requires POSIX directory validation'),
+]
 
 
 @pytest.fixture
