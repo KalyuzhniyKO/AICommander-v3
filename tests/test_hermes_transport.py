@@ -66,17 +66,37 @@ def test_config_env_bounds_do_not_echo_invalid_values(monkeypatch):
     assert str(exc.value)=='Invalid Hermes configuration'
 
 
-@pytest.mark.parametrize('violation',[None,'context','model','schema','repeat','spend_tokens','spend_payload','multiplier','fallback','server_tools','subprocess','exec','git_mutation','git_metadata','platform_metadata'])
-def test_bridge_checks_actual_http_payload_before_dispatch(tmp_path,violation):
+_BRIDGE_CASES = [None,'context','model','schema','repeat','spend_tokens','spend_payload',
+                 'multiplier','fallback','server_tools','subprocess','exec','git_mutation',
+                 'git_metadata','platform_metadata']
+
+
+@pytest.mark.parametrize('layout,violation',[
+    (layout, violation) for layout in ('legacy','modern') for violation in _BRIDGE_CASES
+] + [('unknown',None), ('modern-incomplete',None)])
+def test_bridge_checks_actual_http_payload_before_dispatch(tmp_path,violation,layout):
     """Execute the real bootstrap against an approved fake SDK and MockTransport."""
-    source=tmp_path/'sdk';(source/'pm').mkdir(parents=True);(source/'tools').mkdir()
+    source=tmp_path/'sdk';(source/'pm').mkdir(parents=True)
     (source/'pm'/'__init__.py').write_text('')
-    (source/'tools'/'__init__.py').write_text('')
+    modules = source / ('agent/subagents' if layout == 'modern' else 'tools')
+    modules.mkdir(parents=True)
+    (modules/'__init__.py').touch()
+    if layout == 'modern':
+        (modules.parent/'__init__.py').touch()
+    if layout == 'modern-incomplete':
+        partial = source/'agent/subagents'
+        partial.mkdir(parents=True)
+        (partial/'spawn.py').touch()
     (source/'pm'/'environments.py').write_text('def selected_venv(source):return source\ndef site_packages(root):return root\n')
     (source/'install-stamp.json').write_text(json.dumps({'commit':'f'*40}))
     (source/'run_agent.py').write_text('''
-import httpx
+import httpx, os, subprocess, sys
 from pathlib import Path
+root=Path(__file__).parent
+if (root/'agent'/'subagents'/'output_schema.py').is_file():
+ stamp=Path(os.environ['HERMES_HOME'])/'cache'/'scratch'/'.last_prune'
+ if not stamp.is_file():
+  subprocess.run([sys.executable,'-c','pass'],check=True)
 def reply(request):
  with Path(__file__).with_name("http-dispatches").open("a") as trace:trace.write(request.method+"\\n")
  return httpx.Response(200,stream=httpx.ByteStream(b'{"usage":{"prompt_tokens":3,"completion_tokens":2,"cost":"0.000001","private":"must-not-export"}}'))
@@ -93,8 +113,10 @@ class AIAgent:
   except Exception:pass
  def close(self):self.client.close()
 ''')
-    (source/'tools'/'delegation_output_schema.py').write_text('def append_output_contract(context,schema):return context\n')
-    (source/'tools'/'delegate_tool.py').write_text('''
+    output_name, spawn_name = ('output_schema.py','spawn.py') if layout == 'modern' else ('delegation_output_schema.py','delegate_tool.py')
+    if layout != 'unknown':
+        (modules/output_name).write_text('def append_output_contract(context,schema):return context\n')
+    (modules/spawn_name).write_text('''
 import json
 from run_agent import AIAgent
 VIOLATION = '''+repr(violation)+'''
@@ -129,6 +151,12 @@ def delegate_task(goal,context,parent_agent,background):
              'budget_seconds':8,'operation_id':'fixture-operation','instruction':'synthetic',
              'context':'exact synthetic handoff','output_schema':hermes.output_schema('analyst'),
              'spend_caps':{'max_payload_bytes':16384,'max_output_tokens':64}}
+    if layout in ('unknown','modern-incomplete'):
+        with pytest.raises(hermes.HermesPreflightError) as exc:
+            hermes.run_bridge(config,payload,lambda:False)
+        assert (exc.value.phase, exc.value.error_type) == ('dependencies','ModuleNotFoundError')
+        assert not (source/'http-dispatches').exists()
+        return
     if violation in (None,'git_metadata','platform_metadata'):
         result=hermes.run_bridge(config,payload,lambda:False)
         assert result['usage']=={'prompt_tokens':3,'completion_tokens':2,'cost':'0.000001'}
