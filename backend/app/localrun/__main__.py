@@ -6,6 +6,8 @@ from pathlib import Path
 from ..execution import ExecutionError, OfflineExecutor
 from ..execution.executor import _within
 from ..qa import python_commands
+from .codex_proposal import propose, verify_proposal
+from .codex_pilot import CodexSubscriptionChild, run_codex_pilot
 from .delivery import LocalDeliveryPlan, run_delivery
 from .review import review_context, verify_review
 from .turnkey import SCENARIOS, run_turnkey
@@ -35,8 +37,42 @@ def main(argv=None):
     turnkey.add_argument('--root', required=True, help='Новый каталог с существующим родителем')
     turnkey.add_argument('--python', required=True, help='Доверенный interpreter с pytest и Django')
     turnkey.add_argument('--scenario', choices=SCENARIOS, default='repair')
+    pilot = sub.add_parser('codex-pilot', help='Opt-in Codex subscription pilot (synthetic inventory only)')
+    for name in ('root', 'python', 'codex', 'codex-home'):
+        pilot.add_argument('--' + name, required=True)
+    pilot.add_argument('--allow-chatgpt-request', action='store_true', required=True)
+    draft = sub.add_parser('codex-propose', help='Propose a change to one approved committed file; never apply it')
+    for name in ('repository', 'head', 'file', 'source-sha256', 'task', 'output', 'codex', 'codex-home'):
+        draft.add_argument('--' + name, required=True)
+    draft.add_argument('--allow-chatgpt-request', action='store_true', required=True)
+    inspect = sub.add_parser('verify-codex-proposal', help='Verify artifact and current Git base without applying')
+    for name in ('repository', 'packet', 'packet-sha256'):
+        inspect.add_argument('--' + name, required=True)
     args = parser.parse_args(argv)
     try:
+        if args.action == 'verify-codex-proposal':
+            value = verify_proposal(Path(args.repository), packet=Path(args.packet),
+                                    packet_sha256=args.packet_sha256)
+            print(json.dumps(value, ensure_ascii=True))
+            return 0
+        if args.action == 'codex-propose':
+            value = propose(Path(args.repository), head=args.head, file=args.file,
+                            source_sha256=args.source_sha256, task=args.task,
+                            output=Path(args.output), codex=Path(args.codex),
+                            codex_home=Path(args.codex_home), opt_in=args.allow_chatgpt_request)
+            print(json.dumps({k: v for k, v in value.items() if k != 'diff'}, ensure_ascii=True))
+            return 0
+        if args.action == 'codex-pilot':
+            root = Path(args.root).absolute()
+            child = CodexSubscriptionChild(Path(args.codex), Path(args.codex_home), root.parent)
+            pilot_result = run_codex_pilot(root, args.python, child, opt_in=args.allow_chatgpt_request)
+            qa = pilot_result.qa
+            print(json.dumps({'scope': 'synthetic_codex_pilot', 'state': qa.state,
+                'bundle': str(qa.bundle.relative_to(root)), 'qa_passed': qa.qa_passed,
+                'manifest_sha256': qa.manifest_sha256, 'review_binding': pilot_result.review_binding,
+                'independent_review': 'required', 'owner_decision': pilot_result.owner_decision,
+                'ready_for_pr': False, 'ready_for_merge': False}, ensure_ascii=True))
+            return 0
         if args.action == 'turnkey':
             value = run_turnkey(Path(args.root), args.python, args.scenario)
             print(json.dumps(value, ensure_ascii=True))

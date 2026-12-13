@@ -68,11 +68,14 @@ def project(tmp_path):
     return repo
 
 
-def prepare(tmp_path, project, *, django=False, commands=None, **options):
+def prepare(tmp_path, project, *, django=False, commands=None, evidence_max_bytes=None, **options):
     commands = commands or python_commands(PYTHON, django_settings="qa_settings" if django else None, **options)
+    executor_options = {}
+    if evidence_max_bytes is not None:
+        executor_options["evidence_max_bytes"] = evidence_max_bytes
     executor = OfflineExecutor(allowed_root=tmp_path, repository=project,
                                pool=tmp_path / "pool", commands=commands,
-                               secrets=("literal-sensitive",))
+                               secrets=("literal-sensitive",), **executor_options)
     workspace = executor.create("qa-fixture")
     return executor, workspace, QaRunner(executor, django=django)
 
@@ -246,6 +249,50 @@ def test_evidence_size_limit_and_paths(tmp_path, project):
     with pytest.raises(ExecutionError):
         runner.run(workspace.id)
     executor.cleanup(workspace.id, discard_changes=True)
+
+
+@pytest.mark.parametrize("limit", [1, 8 * 1024 * 1024, 32 * 1024 * 1024])
+def test_evidence_limit_boundaries_and_override(tmp_path, project, limit):
+    executor, workspace, _ = prepare(tmp_path, project, evidence_max_bytes=limit)
+    assert executor._evidence_max_bytes == limit
+    executor.cleanup(workspace.id)
+
+
+def test_evidence_limit_default_and_small_over_budget(tmp_path, project):
+    executor, workspace, _ = prepare(tmp_path, project)
+    assert executor._evidence_max_bytes == 8 * 1024 * 1024
+    executor.cleanup(workspace.id, discard_changes=True)
+    executor, workspace, _ = prepare(tmp_path, project, evidence_max_bytes=1)
+    with pytest.raises(ExecutionError):
+        executor.review_evidence(workspace.id)
+    executor.cleanup(workspace.id, discard_changes=True)
+
+
+@pytest.mark.parametrize("extra", [-1, 0])
+def test_evidence_streaming_respects_exact_aggregate_budget(tmp_path, project, extra):
+    large = project / "tracked-large.bin"
+    large.write_bytes(b"\0" + b"x" * (2 * 1024 * 1024 + 16))
+    git(project, "add", "tracked-large.bin")
+    git(project, "commit", "-m", "Add bounded streaming fixture")
+    tracked = git(project, "ls-files").splitlines()
+    limit = sum((project / name).stat().st_size for name in tracked) + extra
+    executor, workspace, _ = prepare(tmp_path, project, evidence_max_bytes=limit)
+    if extra < 0:
+        with pytest.raises(ExecutionError, match="evidence exceeds"):
+            executor.review_evidence(workspace.id)
+    else:
+        _, digest, complete = executor.review_evidence(workspace.id)
+        assert complete and len(digest) == 64
+        changed = Path(workspace.path) / "tracked-large.bin"
+        changed.write_bytes(large.read_bytes()[:-1] + b"y")
+        assert executor.review_evidence(workspace.id)[1] != digest
+    executor.cleanup(workspace.id, discard_changes=True)
+
+
+@pytest.mark.parametrize("value", [True, False, -1, 0, 32 * 1024 * 1024 + 1, 1.0, "8"])
+def test_invalid_evidence_limit_rejected(tmp_path, project, value):
+    with pytest.raises(ExecutionError, match="evidence byte limit"):
+        prepare(tmp_path, project, evidence_max_bytes=value)
 
 
 def test_export_refuses_linked_directory(tmp_path):

@@ -3,6 +3,7 @@
 
 Read `README.en.md`, `docs/PRODUCT_SPEC.en.md`, `docs/IMPLEMENTATION.en.md`, `docs/ROADMAP.en.md`, `docs/MODEL_SELECTION.en.md` and `docs/OPEN_SOURCE_REVIEW.en.md` before work.
 
+- For tasks from Dot, follow [ADR-002](docs/ADR-002-DOT-WORKFLOW.en.md): confirm scope and base commit, work in a separate checkout, and return the diff and actual test evidence. Do not assign a second coordinator or publish without owner authorization.
 - Respect dependencies: dependent integration steps are sequential, independent work may run in parallel. New PRs target `main`; one Issue per feature branch/PR, with **actual** tests and evidence.
 - Reuse existing Hermes and OmniRouter installed on Zorin OS. First verify their actual interfaces READ-ONLY; never invent APIs or log secrets.
 - Do not claim features are implemented until running verified tests; the v3 foundation is deliberately minimal.

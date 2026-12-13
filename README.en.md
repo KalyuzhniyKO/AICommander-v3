@@ -58,6 +58,8 @@ Hermes taskflow v2 provides [live-tested planning artifacts](docs/HERMES_TASKFLO
 | Local worktree → QA → review bundle | [EN](docs/LOCAL_RUN.en.md) | [RU](docs/LOCAL_RUN.md) |
 | Read-only QA/Git diff viewer | [EN](docs/LOCAL_REVIEW_PANEL.en.md) | [RU](docs/LOCAL_REVIEW_PANEL.md) |
 
+**Development through Dot:** [roles, workflow and acceptance gates](docs/ADR-002-DOT-WORKFLOW.en.md).
+
 ## Local test bootstrap
 Python **3.11–3.14**; Linux/macOS (3.14 also covered by macOS ARM64 CI):
 
