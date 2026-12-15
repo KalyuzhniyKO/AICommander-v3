@@ -10,14 +10,16 @@ import time
 
 import pytest
 
-from backend.app.budgets.runtime import SpendDenied
+from backend.app.budgets.runtime import RuntimeSpend, SpendDenied
 from backend.app.config import Settings
 from backend.app.providers.omniroute import OmniRouteConfig
 from backend.app.storage.db import connect
+from backend.app.taskflow.hermes import HermesDirector, HermesPreflightError
+from backend.app.taskflow.hermes_config import HermesConfig
 from backend.app.taskflow.live_acceptance import check_configuration, run_acceptance
 from backend.app.taskflow.ports import UncertainOperation
 from backend.app.taskflow.service import FlowError
-from test_hermes_taskflow import FixtureRPC, fixture_director
+from test_hermes_taskflow import FixtureRPC, fixture_director, prepare, step
 
 
 @pytest.fixture
@@ -133,7 +135,6 @@ def test_paid_ceiling_is_shared_across_chains_and_unknown_cost_stays_null(tmp_pa
     run_acceptance(fixture_director(rpc),tmp_path,settings,approved_micro_usd=80)
     conn=connect(tmp_path/'acceptance.sqlite3')
     try:
-        from backend.app.budgets.runtime import RuntimeSpend
         account=RuntimeSpend(conn,settings).status()['accounts'][0]
         assert account['budget_committed_micro_usd']==80
         assert account['reported_cost_micro_usd'] is None
@@ -267,3 +268,97 @@ def test_valid_policy_replacement_cannot_change_a_running_chain(tmp_path, settin
         run_acceptance(fixture_director(rpc), tmp_path, settings)
     assert error.value.code == 'server_policy_changed'
     assert len(rpc.calls) == 1
+
+
+@pytest.fixture
+def sdk_source(tmp_path):
+    source = tmp_path / 'sdk'
+    source.mkdir()
+    (source / 'install-stamp.json').write_text(json.dumps({'commit': 'f' * 40}))
+    (source / 'run_agent.py').write_text(
+        "from pathlib import Path\nPath(__file__).with_name('imported').touch()\n"
+    )
+    return source
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Hermes bridge requires POSIX')
+@pytest.mark.parametrize('layout', ['unknown', 'partial-legacy', 'partial-modern-with-legacy'])
+def test_invalid_sdk_layout_refused_before_cli_dispatch(tmp_path, settings, sdk_source, layout):
+    if layout != 'unknown':
+        tools = sdk_source / 'tools'
+        tools.mkdir()
+        (tools / 'delegate_tool.py').touch()
+    if layout == 'partial-modern-with-legacy':
+        (tools / 'delegation_output_schema.py').touch()
+        modern = sdk_source / 'agent' / 'subagents'
+        modern.mkdir(parents=True)
+        (modern / 'spawn.py').touch()
+    payload = json.dumps(dict(python=sys.executable, source=str(sdk_source), expected_commit='f' * 40,
+                              model='synthetic/model', base_url=settings.omniroute.base_url,
+                              api_key=settings.omniroute.api_key))
+    cmd = [sys.executable, '-m', 'backend.app.taskflow.live_acceptance',
+           '--spend-policy', settings.spend_policy_file]
+    workspace = tmp_path / 'acceptance'
+    for flags in (['--check-only'], ['--allow-inference', '--workspace', str(workspace)]):
+        proc = subprocess.run(cmd + flags, input=payload, text=True, capture_output=True, timeout=10)
+        assert settings.omniroute.api_key not in proc.stdout + proc.stderr
+        assert proc.returncode == 1
+        refusal = json.loads(proc.stdout)
+        assert refusal['code'] == 'hermes_sdk_layout_unsupported'
+        assert refusal['bridge_calls'] == 0 and not refusal['passed']
+        assert not (sdk_source / 'imported').exists()
+        if flags == ['--check-only']:
+            assert not workspace.exists()
+    with closing(connect(workspace / 'acceptance.sqlite3')) as conn:
+        for table in ('tasks', 'spend_permissions', 'spend_approvals', 'budget_requests'):
+            assert conn.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0] == 0
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Hermes bridge requires POSIX')
+def test_sdk_layout_change_before_reservation_allows_repair_in_same_db(repository, settings, sdk_source):
+    modern = sdk_source / 'agent' / 'subagents'
+    modern.mkdir(parents=True)
+    (modern / 'spawn.py').touch()
+    schema = modern / 'output_schema.py'
+    schema.touch()
+    config = HermesConfig(enabled=True, source=str(sdk_source), python=sys.executable,
+                          model='synthetic/model', expected_commit='f' * 40)
+    rpc = FixtureRPC()
+    director = HermesDirector(config, settings.omniroute, runner=rpc)
+    director.spending = RuntimeSpend(repository.conn, settings)
+    check_configuration(director, settings)
+    flow, run = prepare(repository, director)
+    schema.unlink()
+    with pytest.raises(FlowError) as exc:
+        step(flow, run)
+    assert exc.value.code == 'hermes_sdk_layout_unsupported'
+    assert not rpc.calls and not flow.list_operations(run.run_id)
+    for table in ('spend_permissions', 'budget_requests'):
+        assert repository.conn.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0] == 0
+    schema.touch()
+    assert len(step(flow, run).artifacts) == 1
+    assert len(rpc.calls) == 1
+
+
+@pytest.mark.parametrize('failure', [
+    UncertainOperation('timeout after send'),
+    TimeoutError('missing response'),
+    HermesPreflightError({'phase': 'dependencies', 'error_type': 'ModuleNotFoundError'}),
+])
+def test_failure_after_claim_keeps_full_reserve(tmp_path, settings, failure):
+    paid_policy(settings)
+
+    class FailingRPC(FixtureRPC):
+        def __call__(self, config, payload, cancelled):
+            self.calls.append(payload)
+            raise failure
+
+    rpc = FailingRPC()
+    with pytest.raises((FlowError, AssertionError)):
+        run_acceptance(fixture_director(rpc), tmp_path, settings, approved_micro_usd=80)
+    assert len(rpc.calls) == 1
+    with closing(connect(tmp_path / 'acceptance.sqlite3')) as conn:
+        assert [r[0] for r in conn.execute('SELECT state FROM spend_permissions')] == ['unknown']
+        rows = conn.execute('SELECT state, estimated_micro_usd FROM budget_requests').fetchall()
+        assert [tuple(r) for r in rows] == [('unknown', 10)] * 3
+        assert RuntimeSpend(conn, settings).ledger.report('runtime.global')['budget_committed_micro_usd'] == 10
