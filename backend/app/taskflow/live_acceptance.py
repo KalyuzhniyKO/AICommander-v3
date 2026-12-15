@@ -109,6 +109,7 @@ def check_configuration(director, settings, *, approved_micro_usd=0):
         runtime = RuntimeSpend(conn, settings)
         policy, route = _verified_route(runtime, director)
         _check_capacity(policy, route, approved_micro_usd, now_ms=runtime.clock())
+        director.check_sdk_layout()
     return policy
 
 

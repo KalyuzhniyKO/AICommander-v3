@@ -175,7 +175,9 @@ def test_insufficient_whole_run_capacity_never_dispatches(tmp_path, settings, po
 @pytest.mark.skipif(os.name != 'posix', reason='Hermes bridge uses a POSIX runtime')
 def test_check_only_cli_validates_locally_without_an_sdk_launch_or_database(tmp_path, settings):
     source = tmp_path / 'fixture-sdk'
-    source.mkdir()
+    (source / 'tools').mkdir(parents=True)
+    for name in ('delegate_tool.py', 'delegation_output_schema.py'):
+        (source / 'tools' / name).touch()
     marker = tmp_path / 'sdk-was-started'
     (source / 'run_agent.py').write_text(f'from pathlib import Path\nPath({str(marker)!r}).touch()\n')
     payload = json.dumps({
@@ -314,8 +316,8 @@ def test_invalid_sdk_layout_refused_before_cli_dispatch(tmp_path, settings, sdk_
             assert conn.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0] == 0
 
 
-@pytest.mark.skipif(os.name != 'posix', reason='Hermes bridge requires POSIX')
-def test_sdk_layout_change_before_reservation_allows_repair_in_same_db(repository, settings, sdk_source):
+@pytest.fixture
+def sdk_step(repository, settings, sdk_source):
     modern = sdk_source / 'agent' / 'subagents'
     modern.mkdir(parents=True)
     (modern / 'spawn.py').touch()
@@ -328,16 +330,42 @@ def test_sdk_layout_change_before_reservation_allows_repair_in_same_db(repositor
     director.spending = RuntimeSpend(repository.conn, settings)
     check_configuration(director, settings)
     flow, run = prepare(repository, director)
+    return flow, run, schema, rpc
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Hermes bridge requires POSIX')
+def test_sdk_layout_change_before_reservation_allows_repair_in_same_db(repository, sdk_step):
+    flow, run, schema, rpc = sdk_step
     schema.unlink()
     with pytest.raises(FlowError) as exc:
         step(flow, run)
-    assert exc.value.code == 'hermes_sdk_layout_unsupported'
+    assert exc.value.code == 'hermes_sdk_layout_unsupported' and exc.value.status_code == 503
     assert not rpc.calls and not flow.list_operations(run.run_id)
     for table in ('spend_permissions', 'budget_requests'):
         assert repository.conn.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0] == 0
     schema.touch()
     assert len(step(flow, run).artifacts) == 1
     assert len(rpc.calls) == 1
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Hermes bridge requires POSIX')
+def test_sdk_layout_change_after_reservation_releases_unclaimed_only(repository, sdk_step, monkeypatch):
+    flow, run, schema, rpc = sdk_step
+    runtime = flow.director.spending
+    prepare_spend = runtime.prepare
+
+    def reserve_then_remove(**kwargs):
+        result = prepare_spend(**kwargs)
+        schema.unlink()
+        return result
+
+    monkeypatch.setattr(runtime, 'prepare', reserve_then_remove)
+    assert step(flow, run).status == 'failed'
+    assert not rpc.calls
+    conn = repository.conn
+    assert [r[0] for r in conn.execute('SELECT state FROM spend_permissions')] == ['released']
+    assert [r[0] for r in conn.execute('SELECT state FROM budget_requests')] == ['released'] * 3
+    assert runtime.ledger.report('runtime.global')['dispatches_claimed'] == 0
 
 
 @pytest.mark.parametrize('failure', [
@@ -354,8 +382,11 @@ def test_failure_after_claim_keeps_full_reserve(tmp_path, settings, failure):
             raise failure
 
     rpc = FailingRPC()
-    with pytest.raises((FlowError, AssertionError)):
+    expected = FlowError if isinstance(failure, UncertainOperation) else AssertionError
+    with pytest.raises(expected) as exc:
         run_acceptance(fixture_director(rpc), tmp_path, settings, approved_micro_usd=80)
+    if isinstance(failure, UncertainOperation):
+        assert exc.value.code == 'operation_unknown'
     assert len(rpc.calls) == 1
     with closing(connect(tmp_path / 'acceptance.sqlite3')) as conn:
         assert [r[0] for r in conn.execute('SELECT state FROM spend_permissions')] == ['unknown']
