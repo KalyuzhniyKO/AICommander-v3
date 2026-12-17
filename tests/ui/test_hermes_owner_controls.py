@@ -20,6 +20,9 @@ def planner_app(tmp_path,monkeypatch):
     from backend.app.taskflow.hermes_config import HermesConfig
     from backend.app.providers.omniroute import OmniRouteConfig
     sdk=tmp_path/'synthetic-sdk';sdk.mkdir();(sdk/'run_agent.py').write_text('# Never executed; fixture RPC replaces upstream only.\n')
+    (sdk / 'tools').mkdir()
+    for name in ('delegate_tool.py', 'delegation_output_schema.py'):
+        (sdk / 'tools' / name).touch()
     cfg=HermesConfig(enabled=True,python=sys.executable,source=str(sdk),model='fixture/planner',expected_commit='f'*40,timeout_seconds=2,max_output_tokens=64)
     omni=OmniRouteConfig(enabled=True,base_url='https://gateway.invalid',api_key='synthetic-planner-key',max_output_tokens=64)
     now=time.time_ns()//1000000

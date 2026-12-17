@@ -13,8 +13,10 @@ import time
 from backend.app.budgets.runtime import SpendDenied, fingerprint, usage_from_response, reported_usage
 from backend.app.budgets.models import Outcome
 from backend.app.execution.process import _Capture
+from .hermes_bridge import _delegation_layout
 from .models import Design, RealPlan, PlanReview, Requirements, HermesProvenance
 from .ports import ProducedArtifact, UncertainOperation
+from .service import FlowError
 
 MAX_BRIDGE_BYTES = 128 * 1024
 
@@ -144,6 +146,17 @@ class HermesDirector:
                     and Path(c.python).is_absolute() and Path(c.python).is_file()
                     and Path(c.source).is_absolute() and (Path(c.source)/'run_agent.py').is_file())
 
+    def check_sdk_layout(self):
+        """Check the bridge's module pair without importing the owner's SDK."""
+        source = Path(self.config.source)
+        try:
+            if not source.is_absolute():
+                raise ModuleNotFoundError
+            _delegation_layout(source)
+        except (ModuleNotFoundError, OSError, ValueError):
+            raise FlowError('hermes_sdk_layout_unsupported',
+                            'Не найдена поддерживаемая пара модулей Hermes SDK.', 503) from None
+
     def _payload(self, role, goal, inputs, operation_id):
         payload={'source':self.config.source,'expected_commit':self.config.expected_commit,
                  'base_url':self.omni.base_url+'/v1','api_key':self.omni.api_key,'model':self.config.model,
@@ -166,6 +179,7 @@ class HermesDirector:
         payload['max_tokens'] = min(payload['max_tokens'],route.max_output_tokens)
         payload['budget_seconds'] = max(1,min(self.config.timeout_seconds,route.timeout_seconds)-5)
         binding = fingerprint({k:v for k,v in payload.items() if k != 'api_key'})
+        self.check_sdk_layout()
         self.spending.prepare(task_id=task_id,run_id=run_id,origin='hermes',role=role,
             provider='omniroute',model=self.config.model,base_url=self.omni.base_url,
             context_sha256=binding,operation_id=operation_id,expected_policy_hash=policy.fingerprint)
@@ -190,6 +204,9 @@ class HermesDirector:
         binding = fingerprint({k:v for k,v in payload.items() if k != 'api_key'})
         if context.cancelled():
             raise SpendDenied('cancelled_before_dispatch')
+        # A layout lost since reservation can still release an unclaimed grant.
+        # After claim, only the existing settlement rules may affect the ledger.
+        self.check_sdk_layout()
         self.spending.claim(context.operation_id,context_sha256=binding,base_url=self.omni.base_url)
         payload['spend_caps'] = {'max_payload_bytes':route.max_payload_bytes,'max_output_tokens':payload['max_tokens']}
         try:

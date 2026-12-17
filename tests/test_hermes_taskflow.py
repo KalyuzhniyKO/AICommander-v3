@@ -65,6 +65,9 @@ class FixtureRPC:
 
 
 class FixtureDirector(HermesDirector):
+    def check_sdk_layout(self):
+        """FixtureRPC is entirely in memory and has no installed SDK."""
+
     @property
     def available(self):return True
 

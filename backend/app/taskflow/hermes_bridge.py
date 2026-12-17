@@ -100,6 +100,28 @@ def _metadata_command(executable, argv, cwd, env, approved):
         return False
 
 
+def _delegation_layout(source):
+    """Resolve both delegation modules from one pinned SDK layout."""
+    modern = [source / 'agent/subagents' / name for name in ('spawn.py', 'output_schema.py')]
+    if all(path.is_file() for path in modern):
+        return 'modern'
+    if not any(path.exists() for path in modern):
+        legacy = [source / 'tools' / name for name in ('delegate_tool.py', 'delegation_output_schema.py')]
+        if all(path.is_file() for path in legacy):
+            return 'legacy'
+    raise ModuleNotFoundError('Unsupported Hermes delegation layout')
+
+
+def _prepare_ephemeral_profile(profile, layout):
+    if layout != 'modern':
+        return
+    # The caller removes this private temporary profile. A fresh stamp avoids
+    # launching Hermes' detached scratch pruner without changing the audit policy.
+    scratch = Path(profile) / 'cache' / 'scratch'
+    scratch.mkdir(mode=0o700, parents=True, exist_ok=False)
+    (scratch / '.last_prune').touch(mode=0o600, exist_ok=False)
+
+
 def main():
     dispatched={'count':0,'http_status':None,'request_check':None}
     agents=[]
@@ -120,6 +142,8 @@ def main():
         # Dependency selection is install metadata, not user configuration/chats.
         scratch=os.environ.pop('HERMES_HOME')
         phase='dependencies'
+        layout = _delegation_layout(source)
+        _prepare_ephemeral_profile(scratch, layout)
         sys.path.insert(0,str(source))
         try:
             from pm.environments import selected_venv,site_packages
@@ -239,8 +263,12 @@ def main():
                 max_tokens=request['max_tokens'],request_overrides={'max_tokens':request['max_tokens'],'response_format':output_format},
                 skip_context_files=True,skip_memory=True,skip_background_review=True,load_soul_identity=False,
                 save_trajectories=False,quiet_mode=True,run_budget_seconds=request['budget_seconds'],fallback_model={},cwd=scratch)
-            from tools.delegate_tool import delegate_task
-            from tools.delegation_output_schema import append_output_contract
+            if layout == 'modern':
+                from agent.subagents.spawn import delegate_task
+                from agent.subagents.output_schema import append_output_contract
+            else:
+                from tools.delegate_tool import delegate_task
+                from tools.delegation_output_schema import append_output_contract
             phase='delegate'
             result=json.loads(delegate_task(goal=request['instruction'],context=append_output_contract(request['context'],request['output_schema']),parent_agent=parent,background=False))
             entries=result.get('results',[])
