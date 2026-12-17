@@ -61,6 +61,9 @@ Hermes taskflow v2 provides [live-tested planning artifacts](docs/HERMES_TASKFLO
 **Development through Dot:** [roles, workflow and acceptance gates](docs/ADR-002-DOT-WORKFLOW.en.md).
 
 ## Local test bootstrap
+
+For Fedora Workstation 45, Ubuntu 24.04 and Zorin 18.x, see the [Linux installation and user-service runbook](docs/LINUX_INSTALL.md) (Russian).
+
 Python **3.11–3.14**; Linux/macOS (3.14 also covered by macOS ARM64 CI):
 
 ```bash
