@@ -1,5 +1,7 @@
 # ADR-001 follow-up: keep one Director and one router
 
+**Development coordinated by Dot** is documented in [ADR-002](ADR-002-DOT-WORKFLOW.en.md). The runtime composition below is unchanged.
+
 **#14 update, 16 October 2026:** [Hermes planning v2](HERMES_TASKFLOW.en.md)
 uses the installed runtime and the same journal/lifecycle. Mock-only statements
 below describe preserved v1 and its offline implementation. Real-result import
