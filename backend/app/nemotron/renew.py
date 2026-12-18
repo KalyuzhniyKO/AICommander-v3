@@ -38,7 +38,7 @@ DB = HOME / ".local/state/aicommander/app.db"
 def settings(path):
     # Only the dedicated zero-cost installation may opt in.
     check(os.getenv("AICOMMANDER_NEMOTRON_DAILY") == "1")
-    check((D / "enabled").is_file() and not (D / "unresolved").exists())
+    check((D / "enabled").is_file())
     provider()
     for unit in ("omniroute-nemotron", "hermes-nemotron-guard"):
         subprocess.run(["systemctl", "--user", "is-active", "--quiet", unit], check=True, timeout=5)
@@ -175,6 +175,13 @@ def renew_accounts(db, policy, clock=None):
     return changed
 
 
+def recent_operation(db):
+    oldest = db.execute(
+        "SELECT min(updated_ms) FROM spend_permissions WHERE state IN ('reserved','dispatched')"
+    ).fetchone()[0]
+    return oldest is not None and 0 <= time.time_ns() // 1_000_000 - oldest < 120_000
+
+
 def update():
     check(DB.is_file() and not DB.is_symlink())
     expected = pinned_template()
@@ -202,6 +209,11 @@ def update():
         with contextlib.closing(sqlite3.connect(DB.as_uri() + "?mode=rw", uri=True)) as db:
             db.execute("BEGIN IMMEDIATE")
             try:
+                # A reservation may have started while provider metadata was in flight.
+                # BEGIN IMMEDIATE closes the race with a concurrent prepare/claim.
+                if recent_operation(db):
+                    db.rollback()
+                    return
                 check(not (D / "unresolved").exists() and (D / "enabled").is_file())
                 count = renew_accounts(db, candidate)
                 refresh = bool(count or prev.get("valid_until_ms", 0) - now < DAY // 2)
@@ -219,10 +231,7 @@ def run():
         # Defer a short active operation without changing its pinned policy.
         if POL.is_file() and DB.is_file() and not DB.is_symlink():
             with contextlib.closing(sqlite3.connect(DB.as_uri() + "?mode=ro", uri=True)) as db:
-                row = db.execute(
-                    "select min(updated_ms) from spend_permissions where state in ('reserved','dispatched')"
-                ).fetchone()
-                if row[0] and 0 <= time.time_ns() // 1000000 - row[0] < 120000:
+                if recent_operation(db):
                     return
         update()
     except BaseException as e:

@@ -28,6 +28,8 @@ the next check. Active operations under 120 seconds defer renewal. A failed
 check moves the active policy to `nemotron-policy.blocked`. The timer cannot
 extend provider key expiry.
 
+The timer checks for in-flight operations again inside the write transaction. The guard shares a 60-second deadline across queueing, metadata checks and inference. A timeout after dispatch retains the hold.
+
 ## Prerequisites
 
 1. Follow the [Linux guide](LINUX_INSTALL.md) for a dedicated checkout in

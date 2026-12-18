@@ -382,3 +382,72 @@ def test_published_policy_rechecks_template_and_preserves_fresh_window(
     metadata[0]["free_model_daily_requests"].update(remaining=50, used=0)
     renew.run()
     profile.policy_gate()
+
+    # Simulate a second connection reserving after the first check but before publication.
+    old = pol.read_bytes()
+
+    def start_operation():
+        with closing(connect(db)) as concurrent:
+            concurrent.execute(
+                "INSERT INTO tasks(title,description,project_id) VALUES('QA','test',1)"
+            )
+            concurrent.commit()
+            runtime = RuntimeSpend(concurrent, settings(pol))
+            runtime.prepare(
+                task_id=1,
+                run_id=None,
+                origin="hermes",
+                role="analyst",
+                provider="omniroute",
+                model=PUBLIC,
+                base_url=BASE,
+                context_sha256="b" * 64,
+            )
+        (tmp_path / "unresolved").touch()
+
+    monkeypatch.setattr(guard, "verify", start_operation)
+    renew.run()
+    assert pol.read_bytes() == old
+    with closing(connect(db)) as conn:
+        assert conn.execute("SELECT state FROM spend_permissions").fetchone()[0] == "reserved"
+        assert conn.execute("SELECT count(*) FROM spend_approvals").fetchone()[0] == 0
+
+
+def test_slow_metadata_cannot_start_late_inference(tmp_path, monkeypatch, metadata):
+    monkeypatch.setattr(guard, "D", tmp_path)
+    monkeypatch.setattr(guard, "policy_gate", lambda: None)
+    (tmp_path / "enabled").touch()
+    (tmp_path / "events.jsonl").touch()
+    now = [100]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    fake_get = guard.get
+
+    def slow(*args, deadline):
+        assert deadline == 120
+        now[0] += 8
+        return fake_get(*args)
+
+    monkeypatch.setattr(guard, "get", slow)
+    post = Mock()
+    monkeypatch.setattr(guard, "request", post)
+    with pytest.raises(TimeoutError):
+        guard.dispatch(body(), deadline=120)
+    post.assert_not_called()
+    assert not (tmp_path / "unresolved").exists()
+
+
+def test_upstream_uses_remaining_budget(monkeypatch):
+    client = Mock()
+    monkeypatch.setattr(guard.http.client, "HTTPSConnection", client)
+    now = [124]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+
+    def slow_read(size):
+        now[0] = 161
+        return b"{}"
+
+    client.return_value.getresponse.return_value.read.side_effect = slow_read
+    with pytest.raises(TimeoutError):
+        guard.request("chat/completions", b"{}", deadline=160)
+    client.assert_called_once_with("openrouter.ai", timeout=36)
+    assert client.return_value.request.call_count == 1

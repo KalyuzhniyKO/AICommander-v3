@@ -6,6 +6,7 @@ import http.server
 import json
 import os
 import secrets
+import socket
 import threading
 import time
 from decimal import Decimal
@@ -23,15 +24,43 @@ def event(kind, **kwargs):
         os.fsync(f.fileno())
 
 
-def request(path, body=None, *, credential=None):
-    c = http.client.HTTPSConnection("openrouter.ai", timeout=68 if body else 9)
+# Leave 25s of the bridge's 85s budget for SDK startup and returning the result.
+GUARD_SECONDS = 60
+
+
+def remaining(deadline):
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("Nemotron deadline exhausted")
+    return left
+
+
+def interrupt(sock):
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass  # Already closed by the response reader.
+
+
+def request(path, body=None, *, credential=None, deadline):
+    # An inactivity timeout alone does not bound a slowly streaming response.
+    end = deadline if body else min(deadline, time.monotonic() + 9)
+    c = http.client.HTTPSConnection("openrouter.ai", timeout=remaining(end))
+    timer = None
     try:
         h = {"Content-Type": "application/json", "Accept": "application/json"}
         if credential is not None:
             h["Authorization"] = "Bearer " + credential
+        c.connect()
+        c.sock.settimeout(remaining(end))
+        timer = threading.Timer(remaining(end), interrupt, args=(c.sock,))
+        timer.daemon = True
+        timer.start()
+        remaining(end)
         c.request("POST" if body else "GET", "/api/v1/" + path, body=body, headers=h)
         r = c.getresponse()
         payload = r.read(2097153)
+        remaining(end)
         check(len(payload) <= 2097152)
         if body and r.status == 429:
             from email.utils import parsedate_to_datetime
@@ -45,11 +74,13 @@ def request(path, body=None, *, credential=None):
             event("rate_limited", retry_until=max(time.time() + 60, until))
         return r.status, payload
     finally:
+        if timer is not None:
+            timer.cancel()
         c.close()
 
 
-def get(path, credential=None):
-    code, b = request(path, credential=credential)
+def get(path, credential=None, *, deadline):
+    code, b = request(path, credential=credential, deadline=deadline)
     check(code == 200)
     return json.loads(b)["data"]
 
@@ -59,10 +90,12 @@ def price(p):
     check(all(Decimal(str(v)) == 0 for v in p.values()))
 
 
-def verify():
+def verify(deadline=None):
+    if deadline is None:
+        deadline = time.monotonic() + GUARD_SECONDS
     credential = private(D / "openrouter.key")
     check(len(credential) >= 8 and credential.isascii() and credential.isprintable())
-    k = get("key", credential)
+    k = get("key", credential, deadline=deadline)
     from datetime import datetime
 
     check(
@@ -80,10 +113,10 @@ def verify():
     check(type(q) == dict and all(type(q.get(x)) == int for x in ("limit", "used", "remaining")))
     check(q["limit"] == 50 and 0 <= q["used"] <= 50 and q["remaining"] == 50 - q["used"])
     check(q["remaining"] > 0)
-    m = get("models/user", credential)
+    m = get("models/user", credential, deadline=deadline)
     check(len(m) == 1 and m[0]["id"] == MODEL)
     price(m[0]["pricing"])
-    e = get("models/" + MODEL + "/endpoints")["endpoints"]
+    e = get("models/" + MODEL + "/endpoints", deadline=deadline)["endpoints"]
     check(
         len(e) == 1
         and e[0]["tag"] == "nvidia"
@@ -171,7 +204,9 @@ def prepare(d):
     return b
 
 
-def dispatch(d):
+def dispatch(d, deadline=None):
+    if deadline is None:
+        deadline = time.monotonic() + GUARD_SECONDS
     b = prepare(d)
     if not (D / "enabled").is_file():
         event("blocked_dry_run", schema="response_format" in d, stream=bool(d.get("stream")))
@@ -179,7 +214,7 @@ def dispatch(d):
     lock = D / "unresolved"
     check(not lock.exists())
     policy_gate()
-    credential = verify()
+    credential = verify(deadline)
     digest = hashlib.sha256(b).hexdigest()
     history = D / "events.jsonl"
     check(history.is_file() and not history.is_symlink())
@@ -198,6 +233,7 @@ def dispatch(d):
         )
     policy_gate()
     check((D / "enabled").is_file() and credential == private(D / "openrouter.key"))
+    remaining(deadline)
     with lock.open("x") as f:
         f.write(digest)
     event(
@@ -207,7 +243,7 @@ def dispatch(d):
         schema="response_format" in d,
         stream=bool(d.get("stream")),
     )
-    status, raw = request("chat/completions", b, credential=credential)
+    status, raw = request("chat/completions", b, credential=credential, deadline=deadline)
     if status != 200:
         event("upstream_refusal", status=status)
         # Explicit 429 with recorded cooldown only. No automatic replay.
@@ -281,6 +317,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_POST(self):
+        deadline = time.monotonic() + GUARD_SECONDS
         try:
             authorized = self.path == "/v1/chat/completions" and secrets.compare_digest(
                 self.headers.get("Authorization", ""), "Bearer " + provider()["apiKey"]
@@ -294,8 +331,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             check(0 < n <= 65536 and not self.headers.get("Transfer-Encoding"))
             self.connection.settimeout(5)
             data = json.loads(self.rfile.read(n))
-            with LOCK:
-                code, obj = dispatch(data)
+            check(LOCK.acquire(timeout=remaining(deadline)))
+            try:
+                remaining(deadline)
+                code, obj = dispatch(data, deadline)
+            finally:
+                LOCK.release()
         except Exception as e:
             event("blocked", reason=type(e).__name__)
             code, obj = 403, {"error": {"message": "Fixed free route unavailable"}}
