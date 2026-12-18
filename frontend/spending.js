@@ -60,6 +60,7 @@
       card.append(node('p',`${t('Попытки отправки','Dispatch attempts')}: ${account.dispatches_claimed} · ${t('Учтено токенов с резервом','Committed tokens incl. reservation')}: ${account.tokens_committed}`));
       card.append(node('p',`${t('Подтверждённые токены: вход / выход','Reported tokens: input / output')}: ${account.reported_input_tokens??t('Неизвестно','Unknown')} / ${account.reported_output_tokens??t('Неизвестно','Unknown')}`));
       card.append(node('p',`${t('Окно разрешения','Authorization window')}: ${date(account.created_ms)} → ${date(account.deadline_ms)}`));
+      if(account.quota_reset_ms)card.append(node('p',t('Локальная квота за сутки UTC','Local UTC daily quota')+' · '+account.remaining_requests+' / '+account.limits.max_requests+' · '+t('Обновление','Reset')+' '+date(account.quota_reset_ms)));
       if(account.states.unknown)card.append(node('p',reason('outcome_unknown'),'error'));
       if(account.overrun)card.append(node('p',reason('usage_overrun'),'error'));
       if(account.cooldown_until_ms>Date.now())card.append(node('p',`${reason('provider_cooldown')} · ${date(account.cooldown_until_ms)}`,'error'));

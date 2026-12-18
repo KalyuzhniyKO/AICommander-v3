@@ -1,6 +1,8 @@
 # Runtime spending control — #18 / panel #19
 
 [Русский](RUNTIME_SPENDING.md)
+[Nemotron Free renewal and UTC daily quota](NEMOTRON_FREE.en.md)
+
 
 The existing ledger now gates legacy rounds, role reruns, manual model checks and
 Hermes StepOperations. Empty `SPEND_POLICY_FILE` denies model dispatch even when
