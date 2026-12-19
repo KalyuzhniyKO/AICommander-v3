@@ -1,6 +1,8 @@
 # Контроль расходов в runtime — #18 / панель #19
 
 [English](RUNTIME_SPENDING.en.md)
+[Автопродление Nemotron Free и суточная квота UTC](NEMOTRON_FREE.md)
+
 
 Контроль подключён к существующим legacy-раундам, повтору роли, ручной проверке
 моделей и Hermes StepOperations. Это не только standalone ledger. При пустом
