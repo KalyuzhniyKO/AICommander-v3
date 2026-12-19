@@ -18,15 +18,14 @@
 | Windows / Python 3.11, 3.12, 3.13, 3.14 | The same required checks |
 | macOS 15 ARM64 / Python 3.14 | `pytest`, `pip check`, `compileall`, and real Chromium/Playwright UI tests |
 | Ubuntu / Python 3.13 | Separate Chromium UI tests and dependency audit |
-| Python 3.15 | **Not yet tested in CI; support is not claimed** |
+| Python 3.15 | Ubuntu + Windows, core health probe before full backend tests |
 
 Source of configuration: [`foundation.yml`](../.github/workflows/foundation.yml); these jobs succeeded in [PR #56 CI](https://github.com/KalyuzhniyKO/AICommander-v3/actions/runs/39107082409). Subsequent changes require new evidence.
 
 ## New Python versions vs. optional Django QA fixtures
 
-- [Python 3.15.0](https://www.python.org/downloads/release/python-3150/) was released on **2026-10-09**. [Issue #58](https://github.com/KalyuzhniyKO/AICommander-v3/issues/58) tracks first assessing core runtime installation separately from `requirements-dev.txt`, an offline API import/startup check, then dev/pytest/browser coverage.
-- `requirements-dev.txt` specifies `Django>=5.2.8,<5.3` **for Django QA test fixtures only**, not application runtime. [Django 5.2](https://docs.djangoproject.com/en/5.2/releases/5.2/) supports Python 3.14 as of 5.2.8; the currently published Django compatibility documentation does **not** claim Python 3.15 support. This is a test dependency risk, not evidence that the FastAPI runtime is incompatible.
-- Independently verify and justify `Django<5.3`, or replace it with a version-aware fixture test strategy. Do not remove an upper bound blindly, but also do not use it indefinitely to avoid evaluating new interpreters.
+- #59 adds mandatory Python 3.15 jobs. Check both jobs at the exact PR SHA before claiming support. #56 covers the earlier matrix only.
+- Fixtures retain the Django 5.2 LTS line for Python 3.11–3.14 to exercise the oldest supported interpreter (Django 6 requires Python 3.12+). On 3.15 install Django 6.1 or newer separately from runtime. CI maintainers should revisit this split at the next Python release or by March 2027.
 - On every new stable Python minor release: open a compatibility issue; exercise a separate clean core environment; classify project bugs versus upstream blockers; fix or document concrete temporary blockers; expand mandatory CI and acceptance criteria when demonstrated. Experimental probing may be clearly marked separately; a probe is not proof of complete support.
 
 ## Definition of done

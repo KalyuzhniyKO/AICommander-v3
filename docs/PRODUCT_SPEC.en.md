@@ -45,7 +45,7 @@ Full rules and acceptance criteria: [Python/macOS compatibility policy](PYTHON_C
 - Keep Python 3.14 in GitHub Actions and test all **declared supported** Python versions on Ubuntu/Windows. Evaluate each new stable Python separately and expand CI after verifiable compatibility work.
 - Require real backend and Chromium/Playwright UI tests on **macOS ARM64**; this is not direct Safari or MacBook Air M4 hardware validation.
 - Repair project and, where possible, dependency incompatibilities with regression coverage. Never weaken CI merely to obtain a passing badge; Python or package constraints need documented technical evidence.
-- Current baseline: **Python 3.11–3.14** on Ubuntu/Windows and **Python 3.14** on macOS ARM64. Python **3.15** (stable as of 2026-10-09) requires independent validation and is not yet claimed as supported.
+- Python 3.15 requires passing both Ubuntu and Windows core and backend jobs. Keep Python 3.11–3.14 and macOS ARM64 3.14.
 - Version upper bounds in test-only packages (notably `Django<5.3` for QA fixtures) require a technical rationale and review plan; do not transfer such bounds to application runtime without evidence.
 
 ## Acceptance for first working product
