@@ -47,7 +47,7 @@ bash scripts/linux-preflight.sh --user-manager
 
 Preflight читает `os-release`, проверяет Python с venv/ensurepip/SQLite и Node/npm.
 Он предпочитает Python 3.14 на Fedora и 3.12 на Ubuntu/Zorin. Для уже установленного
-Python из диапазона 3.11–3.14 задайте `AICOMMANDER_PYTHON`. Создайте окружение
+Python из диапазона 3.11–3.15 задайте `AICOMMANDER_PYTHON`. Создайте окружение
 тем же Python, который выбрал preflight. В Fedora 45 системный `python3`
 указывает на 3.15, поэтому используйте версионированную команду:
 

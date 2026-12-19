@@ -64,7 +64,7 @@ Hermes taskflow v2 provides [live-tested planning artifacts](docs/HERMES_TASKFLO
 
 For Fedora Workstation 45, Ubuntu 24.04 and Zorin 18.x, see the [Linux installation and user-service runbook](docs/LINUX_INSTALL.md) (Russian).
 
-Python **3.11–3.14**; Linux/macOS (3.14 also covered by macOS ARM64 CI):
+Python **3.11–3.15**; Linux/macOS (3.14 also covered by macOS ARM64 CI):
 
 ```bash
 python3 -m venv .venv
@@ -91,7 +91,7 @@ Copy-Item config/models.example.json config/models.json
 .\.venv\Scripts\python.exe -m backend.app.main
 ```
 
-Tests use temporary databases/configuration, ignore the local `.env`, and block live model HTTP calls. GitHub Actions runs compilation and tests on Python 3.11–3.14 on Linux and Windows, Chromium on Linux, and Python 3.14 with Chromium on macOS ARM64. `MAX_MODEL_RETRIES` is the total attempts per model, including the first; exhausted attempts advance to the next model. Tests require no API key.
+Tests use temporary databases/configuration, ignore the local `.env`, and block live model HTTP calls. GitHub Actions runs compilation and tests on Python 3.11–3.15 on Linux and Windows, Chromium on Linux, and Python 3.14 with Chromium on macOS ARM64. `MAX_MODEL_RETRIES` is the total attempts per model, including the first; exhausted attempts advance to the next model. Tests require no API key.
 
 Smoke endpoints: `GET /health`, `POST /tasks` with JSON `{"description":"Check documentation"}`, `GET /tasks/1`, `GET /models/status`. `POST /models/check` and round creation call models when a key is configured; replace placeholder IDs before using them.
 
