@@ -1,0 +1,9 @@
+[Unit]
+Description=Check Nemotron Free every five minutes
+[Timer]
+OnStartupSec=40s
+OnUnitInactiveSec=5min
+AccuracySec=10s
+Unit=aicommander-free-renew.service
+[Install]
+WantedBy=timers.target

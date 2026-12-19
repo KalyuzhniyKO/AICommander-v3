@@ -1,0 +1,18 @@
+[Unit]
+Description=OmniRoute loopback gateway
+
+[Service]
+Type=exec
+WorkingDirectory=%S/omniroute
+Environment="PATH=%h/.local/opt/node24/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
+Environment="DATA_DIR=%S/omniroute"
+Environment=OMNIROUTE_SERVER_HOST=127.0.0.1
+StateDirectory=omniroute
+StateDirectoryMode=0700
+UMask=0077
+ExecStart="%h/.local/bin/omniroute" serve --no-open
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=default.target

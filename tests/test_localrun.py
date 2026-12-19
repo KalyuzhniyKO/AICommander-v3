@@ -414,3 +414,139 @@ def test_example_bundles_remain_valid_with_autocrlf_checkout(tmp_path):
     for name in ('passing','failing'):
         assert verify_bundle(examples / name, allowed_root=examples)['integrity_valid']
     git(source, 'worktree','remove','--force',str(checkout))
+
+
+
+def delivery_args(setup, revisions):
+    root, source, evidence, python = setup
+    plan = root / 'delivery.json'
+    plan.write_text(json.dumps({'revisions': [
+        {'task_id': t.task_id, 'requirements': t.requirements, 'risks': t.risks,
+         'edits': [{'path': e.path, 'content': e.content} for e in t.edits]}
+        for t in revisions
+    ]}), encoding='utf-8')
+    return ['deliver', '--root', str(root), '--repository', str(source),
+            '--pool', str(root / 'pool'), '--evidence', str(evidence),
+            '--plan', str(plan), '--python', python]
+
+
+def test_delivery_real_cli_red_green_independent_review_handoff(setup, capsys):
+    root, source, evidence, _ = setup
+    old_head = git(source, 'rev-parse', 'HEAD')
+    assert main(delivery_args(setup, [task(3), task(2), task(4)])) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result['state'] == 'awaiting_review'
+    assert result['independent_review'] == 'required'
+    assert not result['ready_for_pr'] and not result['ready_for_merge']
+    assert [a['state'] for a in result['attempts']] == ['qa_failed', 'awaiting_review']
+    assert len({a['workspace_id'] for a in result['attempts']}) == 2
+    for a, code in zip(result['attempts'], (1, 0)):
+        bundle = root / a['bundle']
+        manifest = verify_bundle(bundle, allowed_root=evidence,
+                                 expected_manifest_sha256=a['manifest_sha256'])['manifest']
+        report = json.loads((bundle / 'qa-report.json').read_text(encoding='utf-8'))
+        assert manifest['base_commit'] == old_head.strip()
+        assert report['checks'][0]['exit_code'] == code
+        assert not manifest['developer_agent_executed']
+    assert git(source, 'status', '--porcelain') == ''
+    assert git(source, 'rev-parse', 'HEAD') == old_head
+
+
+def test_delivery_stops_after_three_verified_failures(setup, capsys):
+    assert main(delivery_args(setup, [task(3), task(4), task(5)])) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result['state'] == 'repair_exhausted'
+    assert [a['state'] for a in result['attempts']] == ['qa_failed'] * 3
+
+
+@pytest.mark.parametrize('edits', [
+    [task(2), task(2)],
+    [task(3, extra=False), task(2)],
+    [task(3), task(2), task(4), task(5)],
+])
+def test_delivery_rejects_invalid_revisions_before_any_worktree(setup, capsys, edits):
+    assert main(delivery_args(setup, edits)) == 2
+    assert json.loads(capsys.readouterr().out)['error'] == 'local_workflow_failed'
+    assert len(list(setup[2].iterdir())) == 0
+
+
+def test_delivery_will_not_retry_pytest_collection_failure(setup, capsys):
+    # A malformed test file makes pytest exit 2; an implementation revision must not
+    # hide this failure or silently bypass the broken validation environment.
+    source = setup[1]
+    (source / 'test_sample.py').write_text('def (: invalid\n', encoding='utf-8')
+    git(source, 'add', 'test_sample.py')
+    git(source, 'commit', '-m', 'broken test fixture')
+    assert main(delivery_args(setup, [task(3), task(2)])) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result['state'] == 'qa_blocked'
+    assert len(result['attempts']) == 1
+    report = json.loads((setup[0] / result['attempts'][0]['bundle'] / 'qa-report.json').read_text(encoding='utf-8'))
+    assert report['checks'][0]['exit_code'] == 2
+
+
+def test_delivery_preserves_first_evidence_if_source_head_changes(setup, monkeypatch):
+    from backend.app.localrun.delivery import LocalDeliveryPlan, run_delivery
+
+    _, session = manager(setup)
+    original = session.run
+
+    def advance_main(*args, **kwargs):
+        result = original(*args, **kwargs)
+        git(setup[1], 'commit', '--allow-empty', '-m', 'new owner revision')
+        return result
+
+    monkeypatch.setattr(session, 'run', advance_main)
+    result = run_delivery(session, LocalDeliveryPlan((task(3), task(2))))
+    assert result.state == 'stale'
+    assert len(result.attempts) == 1
+    assert len(list(setup[2].iterdir())) == 1
+
+
+@pytest.mark.parametrize(('scenario', 'state', 'attempts', 'developer_calls'), [
+    ('repair', 'reviewed', 2, 2),
+    ('exhausted', 'repair_exhausted', 3, 3),
+    ('infrastructure', 'qa_blocked', 1, 1),
+    ('cancelled', 'cancelled', 0, 1),
+    ('unapproved', 'unapproved_revision', 0, 1),
+    ('diff-mismatch', 'evidence_mismatch', 2, 2),
+    ('review-mismatch', 'review_blocked', 2, 2),
+    ('manual', 'reviewed', 2, 2),
+])
+def test_turnkey_role_cycle_cli(tmp_path, direct_python, scenario, state, attempts, developer_calls):
+    root = tmp_path / 'turnkey'
+    run = subprocess.run([sys.executable, '-m', 'backend.app.localrun', 'turnkey',
+                          '--root', str(root), '--python', direct_python, '--scenario', scenario],
+                         capture_output=True, text=True, timeout=60)
+    result = json.loads(run.stdout)
+    assert run.returncode == (0 if scenario == 'repair' else 1)
+    assert result['state'] == state
+    assert result['decision'] == ('awaiting_owner' if scenario == 'repair' else 'manual_required')
+    assert len(result['attempts']) == attempts
+    assert len(result['developer']) == developer_calls
+    assert result['ready_for_pr'] is result['ready_for_merge'] is False
+    assert git(root / 'source', 'status', '--porcelain') == ''
+    assert len(git(root / 'source', 'worktree', 'list').splitlines()) == 1 + attempts
+
+    if attempts:
+        first = result['attempts'][0]
+        report = json.loads((root / first['bundle'] / 'qa-report.json').read_text())
+        assert report['checks'][0]['exit_code'] == (2 if scenario == 'infrastructure' else 1)
+    for index, developer in enumerate(result['developer'][1:], start=1):
+        feedback = developer['qa_feedback']
+        assert feedback['manifest_sha256'] == result['attempts'][index - 1]['manifest_sha256']
+        assert feedback['criterion'] == result['analyst']['criterion']
+        assert 'FAILED test_inventory.py::test_receive' in feedback['stdout']
+    if state == 'reviewed':
+        review = result['review']
+        assert review['verdict'] == ('approved' if scenario == 'repair' else 'changes_requested')
+        assert review['integrity_valid'] and not review['reviewer_authenticated']
+        final = result['attempts'][-1]
+        assert review['binding']['manifest_sha256'] == final['manifest_sha256']
+        for field, filename in (('requirements_sha256', 'requirements.md'),
+                                ('diff_sha256', 'changes.diff'),
+                                ('qa_report_sha256', 'qa-report.json')):
+            assert review['binding'][field] == hashlib.sha256(
+                (root / final['bundle'] / filename).read_bytes()).hexdigest()
+    else:
+        assert 'review' not in result

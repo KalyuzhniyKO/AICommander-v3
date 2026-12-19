@@ -45,4 +45,8 @@ AGENTS = {
 
 
 def get_agent(role: str) -> Agent:
-    return AGENTS[role]
+    try:
+        return AGENTS[role]
+    except KeyError:
+        known_roles = ", ".join(sorted(AGENTS))
+        raise KeyError(f"Unknown agent role; known roles: {known_roles}") from None

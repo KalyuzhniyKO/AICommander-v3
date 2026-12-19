@@ -28,3 +28,14 @@ dependency-audit.json
 # Private local workflow evidence/worktrees and its dedicated copied interpreter.
 .aicommander-local-runs/
 .venv-local-run/
+
+# Owner-controlled runtime pricing metadata; never copy fixture attestations here.
+config/spend-policy.json
+
+# Private Nemotron runtime material is provisioned outside the checkout.
+openrouter.key
+hermes.key
+panel.env
+router.env
+nemotron-policy.*
+nemotron-free-template.json

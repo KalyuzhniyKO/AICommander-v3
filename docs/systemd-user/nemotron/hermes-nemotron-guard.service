@@ -1,0 +1,13 @@
+[Unit]
+Description=Nemotron Free loopback guard for a dedicated OmniRoute instance
+After=network.target
+[Service]
+Type=exec
+WorkingDirectory=%h/.local/share/aicommander
+ExecStart=%h/.local/share/aicommander/.venv/bin/python -B -s -m backend.app.nemotron.guard
+UMask=0077
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=10
+[Install]
+WantedBy=default.target

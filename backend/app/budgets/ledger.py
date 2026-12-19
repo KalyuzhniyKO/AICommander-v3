@@ -3,10 +3,13 @@ from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
 import json
+import os
 import re
 import sqlite3
 import time
+from uuid import uuid4
 
+from ..nemotron.profile import DAY, REFERENCE
 from .models import Decision, Outcome, Policy, Request
 
 
@@ -23,7 +26,13 @@ def _identifier(value):
 
 
 def _dump(value):
-    return json.dumps(value.model_dump(mode='json',warnings=False),sort_keys=True,separators=(',',':'))
+    payload = value.model_dump(mode='json', warnings=False)
+    # Preserve v1 policy fingerprints for existing zero-fee routes.
+    if isinstance(value, Policy):
+        for route in payload['routes']:
+            if route.get('tariff') is not None and route['tariff'].get('request_micro_usd') == 0:
+                route['tariff'].pop('request_micro_usd')
+    return json.dumps(payload, sort_keys=True, separators=(',', ':'))
 
 
 SCHEMA = (
@@ -47,8 +56,45 @@ class BudgetLedger:
         self.path=Path(path)
         self.clock_ms=clock_ms or (lambda:time.time_ns()//1_000_000)
 
+    @classmethod
+    def for_connection(cls, conn: sqlite3.Connection, *, clock_ms=None):
+        """Use the caller's application connection; nested work never commits it."""
+        ledger = cls.__new__(cls)
+        ledger.path = None
+        ledger._connection = conn
+        ledger.clock_ms = clock_ms or (lambda: time.time_ns() // 1_000_000)
+        return ledger
+
+    @contextmanager
+    def _shared_transaction(self, *, write, initialize):
+        conn = self._connection
+        nested = conn.in_transaction
+        savepoint = 'budget_' + uuid4().hex
+        opened = False
+        try:
+            conn.execute('SAVEPOINT ' + savepoint if nested else ('BEGIN IMMEDIATE' if write else 'BEGIN'))
+            opened = True
+            if not initialize and [r[0] for r in conn.execute('SELECT version FROM budget_version')] != [1]:
+                raise BudgetError('unsupported_ledger_version')
+            yield conn
+            conn.execute('RELEASE SAVEPOINT ' + savepoint) if nested else conn.commit()
+        except BaseException as error:
+            if opened:
+                if nested:
+                    conn.execute('ROLLBACK TO SAVEPOINT ' + savepoint)
+                    conn.execute('RELEASE SAVEPOINT ' + savepoint)
+                else:
+                    conn.rollback()
+            if isinstance(error, sqlite3.Error):
+                raise BudgetError('storage_error') from None
+            raise
+
     @contextmanager
     def _transaction(self, *, write=True, initialize=False):
+        if getattr(self, '_connection', None) is not None:
+            with self._shared_transaction(write=write, initialize=initialize) as conn:
+                yield conn
+            return
         if not initialize and not self.path.is_file():
             raise BudgetError('ledger_uninitialized')
         conn=None
@@ -108,7 +154,18 @@ class BudgetLedger:
         if row is None:raise BudgetError('reservation_not_found')
         return row
 
-    def _totals(self,conn,account_id):
+    def _totals(self,conn,account_id,policy,now):
+        # Only the dedicated free profile has a UTC-day request/token window.
+        # Financial outcomes, live reservations and unresolved holds never age out.
+        limits=policy.limits
+        daily=(os.getenv('AICOMMANDER_NEMOTRON_DAILY') == '1'
+               and account_id.startswith('runtime.') and limits.max_requests==50
+               and limits.lifetime_seconds==86400 and limits.max_total_tokens==50*(65536+2048)
+               and not limits.allow_paid and limits.max_micro_usd==0
+               and policy.routes and all(r.model_id==REFERENCE
+               and r.tariff and r.tariff.quote(65536,2048)==0 for r in policy.routes))
+        cutoff=now-now%DAY
+        daily_requests=daily_tokens=0
         rows=conn.execute("SELECT * FROM budget_requests WHERE account_id=? AND state!='released'",(account_id,)).fetchall()
         tokens=committed=known_cost=dispatched=0
         cost_complete=True
@@ -117,7 +174,14 @@ class BudgetLedger:
             request=Request.model_validate_json(row['request_json'])
             outcome=Outcome.model_validate_json(row['outcome_json']) if row['outcome_json'] else None
             usage=outcome.usage if outcome else None
-            tokens += usage.input_tokens+usage.output_tokens if usage else request.input_tokens+request.output_tokens
+            count=usage.input_tokens+usage.output_tokens if usage else request.input_tokens+request.output_tokens
+            tokens += count
+            if (not daily or row['state'] not in ('completed','quota','rejected')
+                    or not outcome or outcome.kind!=row['state']
+                    or row['updated_ms']>=cutoff or row['estimated_micro_usd']!=0
+                    or request.model_id!=REFERENCE):
+                daily_requests+=1
+                daily_tokens+=count
             actual=usage.cost_micro_usd if usage else None
             committed += actual if actual is not None else row['estimated_micro_usd']
             if row['state']!='reserved':
@@ -126,6 +190,8 @@ class BudgetLedger:
                 else:known_cost+=actual
             states[row['state']]=states.get(row['state'],0)+1
         return {'requests_committed':len(rows),'dispatches_claimed':dispatched,'tokens_committed':tokens,
+                **({'quota_requests':daily_requests,'quota_tokens':daily_tokens,
+                    'quota_reset_ms':cutoff+DAY} if daily else {}),
                 'budget_committed_micro_usd':committed,'known_cost_subtotal_micro_usd':known_cost,
                 'reported_cost_complete':cost_complete,'reported_cost_micro_usd':known_cost if cost_complete else None,
                 'states':states}
@@ -136,9 +202,9 @@ class BudgetLedger:
         if totals['states'].get('unknown',0):return 'outcome_unknown'
         if now+request.timeout_seconds*1000 > account['created_ms']+limits.lifetime_seconds*1000:return 'deadline_exhausted'
         if now<account['cooldown_until_ms']:return 'provider_cooldown'
-        if totals['requests_committed']+int(new)>limits.max_requests:return 'request_limit'
-        if totals['tokens_committed']+(request.input_tokens+request.output_tokens if new else 0)>limits.max_total_tokens:return 'token_budget'
-        if totals['budget_committed_micro_usd']+(quote if new else 0)>limits.max_micro_usd:return 'money_budget'
+        if totals.get('quota_requests',totals['requests_committed'])+int(new)>limits.max_requests:return 'request_limit'
+        if totals.get('quota_tokens',totals['tokens_committed'])+(request.input_tokens+request.output_tokens if new else 0)>limits.max_total_tokens:return 'token_budget'
+        if quote > 0 and totals['budget_committed_micro_usd']+(quote if new else 0)>limits.max_micro_usd:return 'money_budget'
         return None
 
     def reserve(self, account_id, request: Request) -> Decision:
@@ -159,12 +225,12 @@ class BudgetLedger:
             elif route.tariff is None:code='pricing_unknown'
             else:
                 quote=route.tariff.quote(request.input_tokens,request.output_tokens)
-                paid=bool(route.tariff.input_micro_usd_per_million or route.tariff.output_micro_usd_per_million)
+                paid=bool(route.tariff.request_micro_usd or route.tariff.input_micro_usd_per_million or route.tariff.output_micro_usd_per_million)
                 if paid and not policy.limits.allow_paid:code='paid_approval_required'
                 elif request.input_tokens>policy.limits.max_input_tokens:code='input_limit'
                 elif request.output_tokens>policy.limits.max_output_tokens:code='output_limit'
                 elif request.timeout_seconds>policy.limits.max_request_seconds:code='timeout_limit'
-                else:code=self._gate(account,policy,self._totals(conn,account_id),now,request,quote,new=True)
+                else:code=self._gate(account,policy,self._totals(conn,account_id,policy,now),now,request,quote,new=True)
             if code:return Decision(allowed=False,code=code,operation_id=request.operation_id,
                 estimated_micro_usd=quote,cooldown_until_ms=account['cooldown_until_ms'] if code=='provider_cooldown' else None)
             conn.execute("INSERT INTO budget_requests VALUES(?,?,?,?,'reserved',NULL,?)",(request.operation_id,account_id,encoded,quote,now))
@@ -178,7 +244,7 @@ class BudgetLedger:
             if row['state']!='reserved':raise BudgetError('dispatch_already_claimed_or_closed')
             account,policy=self._account(conn,row['account_id']);now=self._now(account)
             request=Request.model_validate_json(row['request_json'])
-            code=self._gate(account,policy,self._totals(conn,account['id']),now,request,row['estimated_micro_usd'],new=False)
+            code=self._gate(account,policy,self._totals(conn,account['id'],policy,now),now,request,row['estimated_micro_usd'],new=False)
             if not code:
                 conn.execute("UPDATE budget_requests SET state='dispatched',updated_ms=? WHERE operation_id=?",(now,operation_id))
             conn.execute('UPDATE budget_accounts SET last_seen_ms=? WHERE id=?',(now,account['id']))
@@ -221,13 +287,13 @@ class BudgetLedger:
     def report(self,account_id):
         with self._transaction(write=False) as conn:
             account,policy=self._account(conn,account_id)
-            totals=self._totals(conn,account_id)
+            totals=self._totals(conn,account_id,policy,self._now())
             return {'schema_version':'1.0','scope':'offline_admission_accounting','currency':'USD',
                 'account_id':account_id,'policy_sha256':sha256(account['policy_json'].encode()).hexdigest(),
                 'limits':policy.limits.model_dump(),'created_ms':account['created_ms'],
                 'deadline_ms':account['created_ms']+policy.limits.lifetime_seconds*1000,
                 'cooldown_until_ms':account['cooldown_until_ms'],'quota_streak':account['quota_streak'],
                 'overrun':bool(account['overrun']),**totals,
-                'remaining_requests':max(0,policy.limits.max_requests-totals['requests_committed']),
-                'remaining_tokens':max(0,policy.limits.max_total_tokens-totals['tokens_committed']),
+                'remaining_requests':max(0,policy.limits.max_requests-totals.get('quota_requests',totals['requests_committed'])),
+                'remaining_tokens':max(0,policy.limits.max_total_tokens-totals.get('quota_tokens',totals['tokens_committed'])),
                 'remaining_micro_usd':max(0,policy.limits.max_micro_usd-totals['budget_committed_micro_usd'])}

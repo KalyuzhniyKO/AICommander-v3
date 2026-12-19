@@ -61,6 +61,10 @@ def relative_parts(relative_path: str):
     return relative.parts
 
 
+class SourceBaseChanged(ExecutionError):
+    """The trusted checkout moved between preapproved revisions."""
+
+
 class OfflineExecutor:
     """Session-scoped manager for disposable, trusted repositories only.
 
@@ -69,7 +73,11 @@ class OfflineExecutor:
     """
 
     def __init__(self, *, allowed_root: Path, repository: Path, pool: Path,
-                 commands: dict[str, CommandSpec], secrets=()):
+                 commands: dict[str, CommandSpec], secrets=(), evidence_max_bytes=8 * 1024 * 1024):
+        if (type(evidence_max_bytes) is not int
+                or not 1 <= evidence_max_bytes <= 32 * 1024 * 1024):
+            raise ExecutionError("Invalid evidence byte limit")
+        self._evidence_max_bytes = evidence_max_bytes
         self.root = Path(allowed_root).absolute()
         self.repository = Path(repository).absolute()
         self.pool = Path(pool).absolute()
@@ -166,12 +174,14 @@ class OfflineExecutor:
             if actual != expected.resolve():
                 raise ExecutionError("Git repository points outside its primary checkout")
 
-    def create(self, task_id: str) -> Workspace:
+    def create(self, task_id: str, *, expected_base: str | None = None) -> Workspace:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", task_id):
             raise ExecutionError("Invalid task identifier")
         with self._exclusive():
             self._validate_repository()
             base = self._git(self.repository, "rev-parse", "HEAD").strip()
+            if expected_base is not None and base != expected_base:
+                raise SourceBaseChanged("Source HEAD changed before approved revision")
             tree = self._git(self.repository, "ls-tree", "-r", base)
             if any(line.startswith(("120000 ", "160000 ")) for line in tree.splitlines()):
                 raise ExecutionError("Symlinks and submodules are forbidden in the fixture")
@@ -278,13 +288,20 @@ class OfflineExecutor:
                     continue
                 size = target.stat().st_size
                 total += size
-                if not target.is_file() or total > 8 * 1024 * 1024:
+                if not target.is_file() or total > self._evidence_max_bytes:
                     raise ExecutionError("QA evidence exceeds its file limit")
                 with target.open("rb") as stream:
-                    data = stream.read(8 * 1024 * 1024 + 1)
-                if len(data) != size:
-                    raise ExecutionError("QA evidence changed while reading")
-                files.append((name, hashlib.sha256(data).hexdigest()))
+                    digest = hashlib.sha256()
+                    remaining = size
+                    while remaining:
+                        chunk = stream.read(min(1024 * 1024, remaining))
+                        if not chunk:
+                            raise ExecutionError("QA evidence changed while reading")
+                        digest.update(chunk)
+                        remaining -= len(chunk)
+                    if stream.read(1):
+                        raise ExecutionError("QA evidence changed while reading")
+                files.append((name, digest.hexdigest()))
             payload = [workspace.id, workspace.base_commit, head, status, diff, files]
             digest = hashlib.sha256(json.dumps(payload, ensure_ascii=True).encode()).hexdigest()
             snapshot = Snapshot(workspace.id, workspace.base_commit, head,

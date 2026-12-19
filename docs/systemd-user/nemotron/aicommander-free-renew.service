@@ -1,0 +1,12 @@
+[Unit]
+Description=Verify Nemotron Free and renew zero-cost windows only
+After=omniroute-nemotron.service hermes-nemotron-guard.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/.local/share/aicommander
+Environment=AICOMMANDER_NEMOTRON_DAILY=1
+ExecStart=%h/.local/share/aicommander/.venv/bin/python -B -s -m backend.app.nemotron.renew
+UMask=0077
+NoNewPrivileges=yes
+TimeoutStartSec=90
