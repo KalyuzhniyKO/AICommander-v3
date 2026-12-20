@@ -57,7 +57,7 @@ class HandoffResult:
 
 
 class OfflineHermesHandoff:
-    """One attempt per Hermes run in this harness instance, including failures."""
+    """One QA attempt per Hermes run per database, including interrupted attempts."""
 
     def __init__(self, flow: Taskflow, session: LocalQaSession, *, allowed_paths: frozenset[str]):
         if (flow.mode != 'hermes' or not isinstance(allowed_paths, frozenset) or not allowed_paths
@@ -78,7 +78,7 @@ class OfflineHermesHandoff:
         # unrecorded decision. Read the current snapshot in the same transaction.
         fingerprint = digest({'endpoint': 'owner', **approval.model_dump()})
         with self._lock:
-            with self._flow.transaction():
+            with self._flow.transaction(write=True):
                 saved = self._flow.conn.execute(
                     'SELECT response_json FROM taskflow_commands '
                     'WHERE run_id=? AND key_hash=? AND request_hash=?',
@@ -88,16 +88,25 @@ class OfflineHermesHandoff:
                     raise ExecutionError('Owner approval was not recorded')
                 approved = self._flow.parse_snapshot(saved['response_json'])
                 current = self._flow._snapshot(pin.run_id)
-            event = current.timeline[-1] if current.timeline else None
-            if (approved != current or current.owner_decision != 'approved'
-                    or current.status != 'done' or current.version != approval.expected_version + 1
-                    or current.reason != pin.approval_reason
-                    or event is None or event.action != 'owner_approve'
-                    or event.version != current.version or event.reason != current.reason
-                    or pin != pin_handoff(current, pin.base_commit, edits)):
-                raise ExecutionError('Stale or mismatched approved handoff')
-            if any(edit.path not in self._allowed_paths for edit in edits):
-                raise ExecutionError('Edit is outside the fixture path allowlist')
+                event = current.timeline[-1] if current.timeline else None
+                if (approved != current or current.owner_decision != 'approved'
+                        or current.status != 'done' or current.version != approval.expected_version + 1
+                        or current.reason != pin.approval_reason
+                        or event is None or event.action != 'owner_approve'
+                        or event.version != current.version or event.reason != current.reason
+                        or pin != pin_handoff(current, pin.base_commit, edits)):
+                    raise ExecutionError('Stale or mismatched approved handoff')
+                if any(edit.path not in self._allowed_paths for edit in edits):
+                    raise ExecutionError('Edit is outside the fixture path allowlist')
+                if pin.run_id not in self._attempts:
+                    claimed = self._flow.conn.execute(
+                        'INSERT INTO taskflow_handoffs(run_id, approval_hash) VALUES(?, ?) '
+                        'ON CONFLICT(run_id) DO NOTHING',
+                        (pin.run_id, fingerprint),
+                    ).rowcount
+                    if not claimed:
+                        raise ExecutionError('Previous handoff attempt is already recorded in this database')
+
             if pin.run_id in self._attempts:
                 result = self._attempts[pin.run_id]
                 if result is None or result.pin != pin or not self._session.is_current(result.qa):
@@ -112,7 +121,17 @@ class OfflineHermesHandoff:
                 edits,
             )
             self._attempts[pin.run_id] = None
+            # Commit the claim before filesystem work. An interruption leaves
+            # the claim in place, even if the result bundle was never written.
             qa = self._session.run(task, expected_base=pin.base_commit)
+            with self._flow.transaction(write=True):
+                updated = self._flow.conn.execute(
+                    'UPDATE taskflow_handoffs SET bundle_id=?, manifest_sha256=? '
+                    'WHERE run_id=? AND approval_hash=? AND bundle_id IS NULL',
+                    (qa.run_id, qa.manifest_sha256, pin.run_id, fingerprint),
+                ).rowcount
+                if updated != 1:
+                    raise ExecutionError('Handoff claim changed before recording QA evidence')
             result = HandoffResult(pin, qa)
             self._attempts[pin.run_id] = result
             return result

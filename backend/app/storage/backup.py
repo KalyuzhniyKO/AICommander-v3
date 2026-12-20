@@ -24,7 +24,7 @@ FLOW_TABLES={'taskflow_runs','taskflow_stages','taskflow_artifacts','taskflow_ev
 BUDGET_TABLES={'budget_accounts','budget_requests','budget_version'}
 SPEND_TABLES={'spend_migrations','spend_scopes','spend_permissions','spend_events','spend_approvals'}
 MANUAL_TABLES={'manual_chatgpt_version','manual_source_cache','manual_selections','manual_exports','manual_answers'}
-COUNT_TABLES=APP_TABLES|FLOW_TABLES|BUDGET_TABLES|SPEND_TABLES|MANUAL_TABLES|{'taskflow_operations','projects','owner_decisions'}
+COUNT_TABLES=APP_TABLES|FLOW_TABLES|BUDGET_TABLES|SPEND_TABLES|MANUAL_TABLES|{'taskflow_operations','taskflow_handoffs','projects','owner_decisions'}
 
 
 class BackupError(Exception):
@@ -136,10 +136,11 @@ def _inspect(path,deadline,max_bytes):
             if BUDGET_TABLES & tables and not budget:raise BackupError('unsupported_schema')
             flow=_versions(conn,tables,'taskflow_migrations');panel=_versions(conn,tables,'panel_migrations');bv=_versions(conn,tables,'budget_version')
             if conn.execute('PRAGMA user_version').fetchone()[0]!=0:raise BackupError('unsupported_schema')
-            if flow not in ([],[1],[1,2],[1,2,3]) or panel not in ([],[1]) or bv not in ([],[1]):raise BackupError('unsupported_schema')
+            if flow not in ([],[1],[1,2],[1,2,3],[1,2,3,4]) or panel not in ([],[1]) or bv not in ([],[1]):raise BackupError('unsupported_schema')
             if ('taskflow_migrations' in tables and not flow) or ('panel_migrations' in tables and not panel):raise BackupError('unsupported_schema')
             if flow and not FLOW_TABLES<=tables:raise BackupError('unsupported_schema')
             if len(flow)>=2 and 'taskflow_operations' not in tables:raise BackupError('unsupported_schema')
+            if ('taskflow_handoffs' in tables) != (4 in flow):raise BackupError('unsupported_schema')
             if not flow and FLOW_TABLES & tables:raise BackupError('unsupported_schema')
             if budget and bv!=[1]:raise BackupError('unsupported_schema')
             spending=_versions(conn,tables,'spend_migrations')
@@ -157,6 +158,9 @@ def _inspect(path,deadline,max_bytes):
                 if table in tables:
                     for state in states:
                         active[table+'.'+state]=conn.execute('SELECT COUNT(*) FROM '+table+' WHERE '+column+'=?',(state,)).fetchone()[0]
+            if 'taskflow_handoffs' in tables:
+                active['taskflow_handoffs.unresolved']=conn.execute(
+                    'SELECT COUNT(*) FROM taskflow_handoffs WHERE bundle_id IS NULL').fetchone()[0]
             deadline.check()
             versions={'taskflow':flow,'panel':panel,'budget':bv}
             if spending:versions['spending']=spending

@@ -57,4 +57,16 @@ def create_hermes_router(repository_dependency, settings_getter):
     def decision(run_id:int,payload:OwnerDecision,repo:Repository=Depends(repository_dependency)):
         return invoke(repo,'apply',run_id,payload)
 
+    @router.post('/runs/{run_id}/inventory')
+    def inventory(run_id:int,payload:dict,repo:Repository=Depends(repository_dependency)):
+        from ..localrun.control import control
+        from subprocess import SubprocessError
+        if (set(payload) != {'action','expected'} or not isinstance(payload['expected'],str)
+                or payload['action'] not in ('status','propose','qa','draft','ci')):
+            raise HTTPException(422,'Invalid inventory command')
+        try:
+            return control(Taskflow(repo.conn,mode='hermes'),run_id,payload['action'],payload['expected'])
+        except (OSError,ValueError,KeyError,RuntimeError,TypeError,SubprocessError,FlowError):
+            raise HTTPException(409,'Inventory pilot blocked. Check approval and saved evidence.') from None
+
     return router

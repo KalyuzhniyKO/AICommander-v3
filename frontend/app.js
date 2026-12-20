@@ -18,9 +18,9 @@ const enLabels = {planned:'Planned', running:'Ready for next step', failed:'Fail
 const label = key => isHermes() && key === 'running' ? (panelLocale.language === 'en' ? 'Active process' : 'Процесс активен') : isHermes() && key === 'done' ? (panelLocale.language === 'en' ? 'Planning artifacts approved' : 'План согласован') : panelLocale.language === 'en' ? (enLabels[key] || labels[key] || key) : (labels[key] || key);
 const tr = value => panelLocale.tr(value);
 let cachedModels = null;
-async function api(path, method = 'GET', payload) {
+async function api(path, method = 'GET', payload, timeoutMs = 15000) {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 15000);
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const options = {method, signal:controller.signal, credentials:'same-origin', headers:{'Content-Type':'application/json','X-AICommander-Request':'1'}};
     if (payload !== undefined) options.body = JSON.stringify(payload);

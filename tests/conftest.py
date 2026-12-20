@@ -13,6 +13,8 @@ def isolated_app(tmp_path,monkeypatch):
     monkeypatch.setattr(app_config,"_dotenv",lambda: None)
     monkeypatch.setenv("PANEL_PASSWORD", "test-panel-password-32-characters-long")
     monkeypatch.setenv("PANEL_USER", "owner")
+    for key in ("ROOT","PYTHON","CODEX","LOGIN","SCRATCH","REPOSITORY","BASE","CHECKS","GH"):
+        monkeypatch.delenv("PILOT_"+key,raising=False)
     monkeypatch.delenv("LOCAL_REVIEW_ROOT", raising=False)
     monkeypatch.delenv("SPEND_POLICY_FILE", raising=False)
     monkeypatch.setenv("OPENROUTER_API_KEY","")

@@ -1,5 +1,13 @@
 # AICommander 3.0 — dependency-aware roadmap
 
+## December 2026 update
+
+- #76–#79 brought Linux preflight, Hermes transport safeguards and free Nemotron policy renewal. #59 (37a46d2) adds Python 3.15 core and backend CI on Windows and Ubuntu. macOS ARM64 + Chromium remains on 3.14.
+- [Inventory pilot](INVENTORY_PILOT.en.md) covers persistent QA, zero-cost receipt recovery, Codex proposals, independent signature checks and draft/CI controls for one synthetic fixture. Planning approval alone does not prove QA.
+- Pending on Fedora for #14 and #18 are installed revision, startup, route and ledger checks, UTC renewal and live acceptance. #15–#17, #19 and #28 still need independent operator and repository acceptance. #20–#22 require isolation, recovery, warehouse pilot and installation evidence. Track dependencies in #24.
+
+## Historical snapshots
+
 
 ## Verified update — 4 November 2026
 
@@ -7,7 +15,7 @@ PR #62 connects [runtime spending controls](RUNTIME_SPENDING.en.md) to current i
 
 [Русская версия](ROADMAP.md) · [Current implementation](IMPLEMENTATION.en.md) · [Historical audit](AUDIT_2026-10-15.md)
 
-## Current `main` status — 4 November 2026
+## Archived `main` status — 4 November 2026
 
 - **#10–#13 closed:** authorized OmniRoute/Hermes live transport/inventory checks were completed after [PR #41](https://github.com/KalyuzhniyKO/AICommander-v3/pull/41).
 - **#14 open:** Hermes taskflow v2 provides real planning and role handoffs. Final complete live acceptance still blocked by provider quota.

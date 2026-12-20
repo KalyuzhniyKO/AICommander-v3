@@ -174,3 +174,17 @@ def test_unknown_operation_blocks_new_model_actions_until_explicit_cancel(owner_
     page.locator('#stopTask').click()
     expect(page.locator('#taskMeta')).to_contain_text('Отменён')
     assert calls==[]
+
+
+def test_inventory_controls_fail_closed(owner_page,monkeypatch):
+    page,expect,calls=owner_page
+    monkeypatch.delenv('PILOT_ROOT',raising=False)
+    create_start(page,expect)
+    for _ in range(3):
+        expect(page.locator('#stepTask')).to_be_enabled()
+        page.locator('#stepTask').click()
+    expect(page.locator('#inventoryRefresh')).to_be_visible()
+    page.locator('#inventoryRefresh').click()
+    expect(page.locator('#inventoryEvidence')).to_contain_text('Пилот отключён')
+    expect(page.locator('#inventoryNext')).to_be_hidden()
+    assert len(calls)==3

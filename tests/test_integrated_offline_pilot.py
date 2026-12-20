@@ -3,6 +3,7 @@ from contextlib import closing
 from dataclasses import replace
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -145,3 +146,89 @@ def test_unverified_route_blocks_acceptance_without_dispatch_or_spend(tmp_path,
                 (SELECT count(*) FROM budget_requests)
         """).fetchone()
     assert tuple(counts) == (0, 0, 0, 0)
+
+
+@pytest.mark.skipif(os.name!="posix", reason="POSIX private pilot directory")
+def test_control_pilot(client, tmp_path, monkeypatch, direct_python,
+                                           declared_free_sdk_policy):
+    rpc = InventoryRPC()
+    check_configuration(fixture_director(rpc), main.settings)
+    assert rpc.calls == []
+    monkeypatch.setattr(hermes_api, 'HermesDirector', lambda *_: fixture_director(rpc))
+
+    response = client.post('/tasks', json={'description': CRITERION})
+    assert response.status_code == 200
+    task_id = response.json()['id']
+    response = client.post(f'/taskflow/v2/tasks/{task_id}/runs',
+                           json={'idempotency_key': 'pilot', 'max_steps': 3})
+    assert response.status_code == 200
+    run = HermesRunSnapshot.model_validate(response.json())
+    path = f'/taskflow/v2/runs/{run.run_id}'
+    for index, action in enumerate(('start', 'step', 'step', 'step')):
+        response = client.post(path + '/commands', json={
+            'idempotency_key': f'{action}-{index}', 'expected_version': run.version,
+            'action': action,
+        })
+        assert response.status_code == 200
+        run = HermesRunSnapshot.model_validate(response.json())
+    assert run.status == 'awaiting_owner'
+    assert [call['role'] for call in rpc.calls] == ['analyst', 'developer', 'reviewer']
+    assert run.artifacts[-1].content.scope == 'planning_only'
+
+    from backend.app.localrun import control
+    from backend.app.localrun.draft import Draft
+    from backend.app.github_status import PublicGitHubStatus
+    root=tmp_path/'private'
+    root.mkdir(mode=0o700)
+    for name,value in dict(ROOT=str(root),PYTHON=direct_python,REPOSITORY='test/aicommander-inventory-fixture',
+                           BASE='a'*40,CHECKS='fixture').items():
+        monkeypatch.setenv('PILOT_'+name,value)
+    class Child:
+        def propose(self,prompt):
+            return dict(schema_version=1,path='inventory.py',function='receive',body='return stock + quantity')
+    monkeypatch.setattr(control,'child',Child)
+    def invoke(action,expected='',status=200):
+        result=client.post(path+'/inventory',json=dict(action=action,expected=expected))
+        assert result.status_code==status, result.text
+        return result.json()
+    assert invoke('status')['stage']=='plan'
+    proposal=invoke('propose',str(run.version))
+    invoke('propose',str(run.version),409)
+    invoke('qa','wrong',409)
+    result=invoke('qa',proposal['approval'])
+    assert result['stage']=='review' and len(result['checks'])==3
+    invoke('qa',proposal['approval'],409)
+    assert invoke('status')['manifest']==result['manifest']
+    invoke('draft',result['manifest'],409)
+    def verify(directory,statement):
+        assert json.loads(statement)['approve']['manifest_sha256']==result['manifest']
+        assert (directory/'approval.sig').read_bytes()==b'fixture'
+    (root/str(run.run_id)/'approval.sig').write_bytes(b'fixture')
+    monkeypatch.setattr(control,'signed',verify)
+    assert invoke('status')['stage']=='reviewed'
+    calls=[]
+    def api(self,endpoint,payload=None):
+        import base64
+        if payload: calls.append(endpoint)
+        if endpoint.startswith('git/ref/'): return dict(object=dict(sha=self.base))
+        if endpoint.startswith('contents/'):
+            return dict(type='file',encoding='base64',content=base64.b64encode(
+                b'def receive(stock, quantity):\n    return stock - quantity\n'))
+        if endpoint.startswith('git/commits/'): return dict(tree=dict(sha='b'*40))
+        if endpoint=='git/trees':
+            assert payload['tree'][0]['content'].endswith('return stock + quantity\n')
+        if endpoint.startswith('pulls'):
+            if payload: assert payload['draft'] is True and payload['base']=='main'
+            return dict(draft=True,head=dict(sha='c'*40),base=dict(ref='main',sha=self.base),number=9,state='open')
+        return dict(sha='c'*40)
+    monkeypatch.setattr(Draft,'api',api)
+    head=['c'*40]
+    monkeypatch.setattr(PublicGitHubStatus,'snapshot',
+        lambda self,n:dict(head_sha=head[0],draft=True,pull_state='open',all_expected_checks_passed=True))
+    invoke('draft','stale',409)
+    assert invoke('draft',result['manifest'])['ci']['all_expected_checks_passed']
+    invoke('draft',result['manifest'],409)
+    assert calls==['git/trees','git/commits','git/refs','pulls']
+    head[0]='d'*40
+    invoke('ci','',409)
+    assert len(rpc.calls)==3

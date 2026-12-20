@@ -400,3 +400,32 @@ def test_stale_policy_during_claim_revokes_unsent_reservations(runtime_store,mon
         base_url='https://models.invalid/v1',messages=[{'role':'user','content':'fixture'}],timeout_seconds=1,send=closed)
     assert runtime.conn.execute('SELECT state FROM spend_permissions').fetchone()[0]=='released'
     assert runtime.ledger.report('runtime.global')['requests_committed']==0
+
+
+@pytest.mark.parametrize('case',['valid','restart','mismatch','paid','timeout','partial','wrong_provider','truncated'])
+def test_unknown_bridge_receipt(runtime_store,case):
+    from backend.app.nemotron.profile import template, BASE, PUBLIC
+    from backend.app.taskflow.hermes_bridge import _zero_receipt
+    from backend.app.budgets.receipts import remember
+    runtime,_,path,now,_ = runtime_store
+    key='only-for-test-fixtures'
+    runtime.settings=replace(runtime.settings,omniroute=replace(runtime.settings.omniroute,api_key=key))
+    path.write_text(json.dumps(dict(template(key),verified_at_ms=now[0]-1,valid_until_ms=now[0]+1000000)))
+    binding='f'*64
+    oid,_=runtime.prepare(task_id=1,run_id=None,origin='hermes',role='analyst',provider='omniroute',
+                          model=PUBLIC,base_url=BASE,context_sha256=binding)
+    runtime.claim(oid,context_sha256=binding,base_url=BASE)
+    raw=json.dumps(dict(model=PUBLIC.removeprefix('openrouter/'),provider='other' if case=='wrong_provider' else 'NVIDIA',
+                        usage=dict(prompt_tokens=10,completion_tokens=4,cost=int(case=='paid')))).encode()
+    data=b'data: '+raw+b'\n\n'+(b'' if case=='partial' else b'data: [DONE]')
+    usage=_zero_receipt([dict(data=data,overflow=False,complete=case!="truncated")],dict(count=1,http_status=None if case=='timeout' else 200))
+    remember(runtime,oid,'a'*64 if case=='mismatch' else binding,usage)
+    if case!='restart':
+        runtime.finish(oid)
+    for _ in range(2):
+        RuntimeSpend(runtime.conn,runtime.settings,clock_ms=runtime.clock).recover_interrupted()
+    ok=case in ('valid','restart')
+    state='completed' if ok else 'unknown'
+    assert runtime.permission(oid)['state']==state
+    assert [r[0] for r in runtime.conn.execute('SELECT state FROM budget_requests')]==[state]*3
+    assert runtime.conn.execute("SELECT count(*) FROM spend_events WHERE code='verified_zero_receipt'").fetchone()[0]==int(ok)
