@@ -115,6 +115,8 @@ def run_bridge(config, payload, cancelled):
                 raise HermesPreflightError(data) from None
             failure=UncertainOperation('Hermes did not confirm a completed result')
             status=data.get('http_status') if isinstance(data,dict) else None
+            if type(status) is int and status==200 and data.get('dispatched') is True:
+                failure.zero_receipt=data.get('zero_receipt')
             if type(status) is int and status==429:
                 delay=data.get('retry_after_seconds')
                 if type(delay) is not int or not 0<=delay<=86400:delay=None
@@ -212,6 +214,9 @@ class HermesDirector:
         try:
             response=self.runner(replace(self.config,timeout_seconds=min(self.config.timeout_seconds,route.timeout_seconds)),payload,context.cancelled)
         except UncertainOperation as error:
+            if getattr(error,'zero_receipt',None):
+                from backend.app.budgets.receipts import remember
+                remember(self.spending,context.operation_id,binding,error.zero_receipt)
             outcome = getattr(error,'budget_outcome',None)
             if isinstance(outcome,Outcome):self.spending.pending[context.operation_id]=outcome
             raise

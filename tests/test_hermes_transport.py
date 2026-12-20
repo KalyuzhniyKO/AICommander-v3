@@ -66,7 +66,7 @@ def test_config_env_bounds_do_not_echo_invalid_values(monkeypatch):
     assert str(exc.value)=='Invalid Hermes configuration'
 
 
-_BRIDGE_CASES = [None,'context','model','schema','repeat','spend_tokens','spend_payload',
+_BRIDGE_CASES = [None,'post_parse','context','model','schema','repeat','spend_tokens','spend_payload',
                  'multiplier','fallback','server_tools','subprocess','exec','git_mutation',
                  'git_metadata','platform_metadata']
 
@@ -99,6 +99,8 @@ if (root/'agent'/'subagents'/'output_schema.py').is_file():
   subprocess.run([sys.executable,'-c','pass'],check=True)
 def reply(request):
  with Path(__file__).with_name("http-dispatches").open("a") as trace:trace.write(request.method+"\\n")
+ if (root/'zero').exists():
+  return httpx.Response(200,json={'provider':'NVIDIA','model':'nvidia/nemotron-3.5-super-vl:free','usage':{'prompt_tokens':3,'completion_tokens':2,'cost':0}})
  return httpx.Response(200,stream=httpx.ByteStream(b'{"usage":{"prompt_tokens":3,"completion_tokens":2,"cost":"0.000001","private":"must-not-export"}}'))
 class AIAgent:
  count=0
@@ -142,6 +144,7 @@ def delegate_task(goal,context,parent_agent,background):
  if VIOLATION=='fallback':body['models']=['expensive/other']
  if VIOLATION=='server_tools':body['functions']=[{'name':'expensive-tool'}]
  child.client.post(child.base_url+'/chat/completions',json=body)
+ if VIOLATION=='post_parse':raise ValueError('after HTTP response')
  if VIOLATION=='repeat':child.client.post(child.base_url+'/chat/completions',json=body)
  return json.dumps({'results':[{'status':'completed','summary':'{}'}]})
 ''')
@@ -151,6 +154,13 @@ def delegate_task(goal,context,parent_agent,background):
              'budget_seconds':8,'operation_id':'fixture-operation','instruction':'synthetic',
              'context':'exact synthetic handoff','output_schema':hermes.output_schema('analyst'),
              'spend_caps':{'max_payload_bytes':16384,'max_output_tokens':64}}
+    if violation=='post_parse':
+        (source/'zero').touch()
+        with pytest.raises(UncertainOperation) as exc:
+            hermes.run_bridge(config,payload,lambda:False)
+        assert exc.value.zero_receipt==dict(prompt_tokens=3,completion_tokens=2,cost=0)
+        assert (source/'http-dispatches').read_text().splitlines()==['POST']
+        return
     if layout in ('unknown','modern-incomplete'):
         with pytest.raises(hermes.HermesPreflightError) as exc:
             hermes.run_bridge(config,payload,lambda:False)

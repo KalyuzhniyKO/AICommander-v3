@@ -87,6 +87,16 @@ class CodexPilotResult:
     ready_for_merge: bool = False
 
 
+def inventory_proposal(child):
+    prompt = (f'Propose JSON only for the fixed fixture function {FIXTURE_FUNCTION} in '
+              f'{FIXTURE_PATH}. It currently returns stock minus quantity. It must return '
+              f'stock plus quantity. Requirement: {FIXTURE_REQUIREMENT}. Do not use tools or '
+              'read files. Return JSON with schema_version 1, path inventory.py, function receive, '
+              'and only the single Python return statement as body, without indentation.')
+    proposal = CodexProposal.parse(child.propose(prompt))
+    return proposal
+
+
 def run_codex_pilot(root: Path, python: str, child: ProposalChild, *, opt_in: bool = False,
                     api_key: str | None = None) -> CodexPilotResult:
     """Run one explicitly opted-in, fixed-fixture Codex proposal through localrun."""
@@ -100,12 +110,7 @@ def run_codex_pilot(root: Path, python: str, child: ProposalChild, *, opt_in: bo
     _no_links(root)
     if root.exists():
         raise ExecutionError('Use a new synthetic fixture directory')
-    prompt = (f'Propose JSON only for the fixed fixture function {FIXTURE_FUNCTION} in '
-              f'{FIXTURE_PATH}. It currently returns stock minus quantity. It must return '
-              f'stock plus quantity. Requirement: {FIXTURE_REQUIREMENT}. Do not use tools or '
-              'read files. Return JSON with schema_version 1, path inventory.py, function receive, '
-              'and only the single Python return statement as body, without indentation.')
-    proposal = CodexProposal.parse(child.propose(prompt))
+    proposal = inventory_proposal(child)
     task = LocalTask('codex-inventory-pilot', FIXTURE_REQUIREMENT, FIXTURE_RISK, (proposal.edit(),))
     session = synthetic_session(root, python)
     result = session.run(task)

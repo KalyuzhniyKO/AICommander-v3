@@ -97,6 +97,15 @@ def migrate_taskflow(conn):
         if conn.execute("SELECT 1 FROM taskflow_migrations WHERE version=3").fetchone() is None:
             migrate_hermes_tables(conn)
             conn.execute("INSERT INTO taskflow_migrations(version) VALUES(3)")
+        if conn.execute("SELECT 1 FROM taskflow_migrations WHERE version=4").fetchone() is None:
+            conn.execute("""CREATE TABLE taskflow_handoffs(
+                run_id INTEGER PRIMARY KEY REFERENCES taskflow_runs(id),
+                approval_hash TEXT NOT NULL CHECK(length(approval_hash)=64),
+                claimed_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+                bundle_id TEXT CHECK(length(bundle_id)=32),
+                manifest_sha256 TEXT CHECK(length(manifest_sha256)=64),
+                CHECK((bundle_id IS NULL) = (manifest_sha256 IS NULL)))""")
+            conn.execute("INSERT INTO taskflow_migrations(version) VALUES(4)")
         conn.commit()
     except BaseException:
         conn.rollback()

@@ -8,6 +8,7 @@ import re
 import time
 from uuid import uuid4
 
+from .receipts import reconcile
 from .ledger import BudgetError, BudgetLedger, _dump
 from .models import Policy, Route, Request, Outcome, Usage
 from .runtime_policy import load_runtime_policy
@@ -238,6 +239,8 @@ class RuntimeSpend:
             for _, reservation in json.loads(row['reservations_json']):
                 self.ledger.record(reservation,outcome)
             self.conn.execute('UPDATE spend_permissions SET state=?,updated_ms=? WHERE id=?',(outcome.kind,self.clock(),operation_id))
+            if outcome.kind == 'unknown':
+                reconcile(self,self.permission(operation_id))
 
     def call(self, *, task_id, origin, role, provider, model, base_url, messages, send, timeout_seconds, cancelled=lambda:False, output_limit=None, credential_sha256=None):
         if credential_sha256 is not None and credential_sha256 != self.credential_sha256(provider):
@@ -294,6 +297,8 @@ class RuntimeSpend:
     def recover_interrupted(self):
         """No replay: revoke unclaimed grants and conservatively hold dispatched ones."""
         with self.ledger._transaction():
+            for row in self.conn.execute("SELECT * FROM spend_permissions WHERE state='unknown' AND usage_evidence_json IS NOT NULL").fetchall():
+                reconcile(self,row)
             rows = self.conn.execute("SELECT id FROM spend_permissions WHERE state IN ('reserved','dispatched')").fetchall()
             for row in rows:
                 self.finish(row['id'],Outcome(kind='unknown'))

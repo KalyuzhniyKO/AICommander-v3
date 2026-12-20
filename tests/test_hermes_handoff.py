@@ -1,4 +1,5 @@
 """Explicit Hermes-to-QA proof using a fixture transport and a real Git worktree."""
+from contextlib import closing
 from dataclasses import replace
 from hashlib import sha256
 import json
@@ -10,7 +11,10 @@ from backend.app.execution import ExecutionError
 from backend.app.execution.executor import SourceBaseChanged
 from backend.app.hermes_handoff import OfflineHermesHandoff, pin_handoff
 from backend.app.localrun.workflow import TextEdit
+from backend.app.storage import backup
+from backend.app.storage.db import connect
 from backend.app.taskflow.models import OwnerDecision
+from backend.app.taskflow.service import Taskflow
 from test_hermes_taskflow import declared_free_sdk_policy, fixture_director, FixtureRPC, prepare, step
 from test_localrun import direct_python, git, manager, setup
 
@@ -31,7 +35,7 @@ def approve(flow, run, pin):
     return decision, flow.apply(run.run_id, decision)
 
 
-def test_passing_qa_and_exact_diff_receipt_replay(planned, setup):
+def test_passing_qa_and_exact_diff_receipt_replay(planned, setup, tmp_path):
     flow, run, base, rpc = planned
     edits = (TextEdit('sample.py', 'VALUE = 2\n'),)
     pin = pin_handoff(run, base, edits)
@@ -64,6 +68,16 @@ def test_passing_qa_and_exact_diff_receipt_replay(planned, setup):
     with pytest.raises(ExecutionError, match='different evidence'):
         handoff.review(result, receipt=receipt)
     assert handoff.run(pin, decision, edits) is result
+    recorded = flow.conn.execute(
+        'SELECT bundle_id, manifest_sha256 FROM taskflow_handoffs WHERE run_id=?',
+        (pin.run_id,),
+    ).fetchone()
+    assert tuple(recorded) == (result.qa.run_id, result.qa.manifest_sha256)
+    with closing(connect(tmp_path / 'repository.db')) as reopened:
+        restarted = OfflineHermesHandoff(Taskflow(reopened, mode='hermes'), session,
+                                          allowed_paths=frozenset({'sample.py'}))
+        with pytest.raises(ExecutionError, match='already recorded'):
+            restarted.run(pin, decision, edits)
     assert len(list(setup[2].glob('*/manifest.json'))) == 1
     assert flow.get(run.run_id) == approved
     assert not approved.code_executed and not approved.qa_verified
@@ -128,5 +142,43 @@ def test_stale_source_sha_refuses_worktree_and_retry(planned, setup):
         handoff.run(pin, decision, edits)
     with pytest.raises(ExecutionError, match='Previous handoff attempt'):
         handoff.run(pin, decision, edits)
+    assert list(executor.pool.iterdir()) == []
+    assert list(setup[2].iterdir()) == []
+
+
+def test_interrupted_claim_blocks_another_connection_and_survives_restore(
+    planned, setup, tmp_path, monkeypatch,
+):
+    flow, run, base, _ = planned
+    edits = (TextEdit('sample.py', 'VALUE = 2\n'),)
+    pin = pin_handoff(run, base, edits)
+    decision, _ = approve(flow, run, pin)
+    executor, session = manager(setup)
+    allowed = frozenset({'sample.py'})
+    source = tmp_path / 'repository.db'
+    handoff = OfflineHermesHandoff(flow, session, allowed_paths=allowed)
+
+    def interrupt_after_claim(*args, **kwargs):
+        with closing(connect(source)) as other:
+            other_handoff = OfflineHermesHandoff(Taskflow(other, mode='hermes'), session,
+                                                 allowed_paths=allowed)
+            with pytest.raises(ExecutionError, match='already recorded'):
+                other_handoff.run(pin, decision, edits)
+        raise InterruptedError('fixture stopped after durable claim')
+
+    monkeypatch.setattr(session, 'run', interrupt_after_claim)
+    with pytest.raises(InterruptedError):
+        handoff.run(pin, decision, edits)
+    snapshot = backup.create_backup(source, 'handoff.zip', root=tmp_path)
+    metadata = snapshot['manifest']['metadata']
+    assert metadata['row_counts']['taskflow_handoffs'] == 1
+    assert metadata['unresolved_counts']['taskflow_handoffs.unresolved'] == 1
+    assert metadata['operator_recovery_required'] is True
+    backup.restore_backup('handoff.zip', 'restored.db', root=tmp_path)
+    with closing(connect(tmp_path / 'restored.db')) as restored:
+        restored_handoff = OfflineHermesHandoff(Taskflow(restored, mode='hermes'), session,
+                                                allowed_paths=allowed)
+        with pytest.raises(ExecutionError, match='already recorded'):
+            restored_handoff.run(pin, decision, edits)
     assert list(executor.pool.iterdir()) == []
     assert list(setup[2].iterdir()) == []

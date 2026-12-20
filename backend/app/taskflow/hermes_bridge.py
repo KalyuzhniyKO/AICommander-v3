@@ -39,6 +39,42 @@ def _retry_after(value):
     return min(86400,max(0,math.ceil(delay))) if math.isfinite(delay) else None
 
 
+def _zero_receipt(captures, dispatched):
+    # Require a complete transport response, never an agent summary or partial SSE.
+    if (dispatched['count'] != 1 or dispatched['http_status'] != 200 or len(captures)!=1
+            or not captures[0].get('complete') or captures[0]['overflow']):
+        return None
+    raw = bytes(captures[0]['data']).strip()
+    def unique(pairs):
+        if len(dict(pairs))!=len(pairs):
+            raise ValueError
+        return dict(pairs)
+    def parse(data):
+        return json.loads(data,object_pairs_hook=unique,parse_float=Decimal)
+    try:
+        if raw.startswith(b'{'):
+            rows=[parse(raw)]
+        else:
+            lines=[line.strip() for line in raw.splitlines() if line.strip()]
+            if not lines or lines.pop()!=b'data: [DONE]' or any(not x.startswith(b'data:') for x in lines):
+                return None
+            rows=[parse(x[5:]) for x in lines]
+        models={'nvidia/nemotron-3.5-super-vl:free','nvidia/nemotron-3.5-super-vl-20261015:free'}
+        if (not rows or any(not isinstance(x,dict) or 'error' in x for x in rows)
+                or not {x.get('model') for x in rows if 'model' in x}
+                or any(x['model'] not in models for x in rows if 'model' in x)
+                or {x['provider'].lower() for x in rows if 'provider' in x} != {'nvidia'}
+                or any(x.get('usage') is not None for x in rows[:-1])):
+            return None
+        u=rows[-1]['usage']
+        if type(u['cost']) not in (int,Decimal) or u['cost']!=0:
+            return None
+        if all(type(u[k]) is int and 0<=u[k]<=65536 for k in ('prompt_tokens','completion_tokens')):
+            return dict(cost=0,prompt_tokens=u['prompt_tokens'],completion_tokens=u['completion_tokens'])
+    except (TypeError,ValueError,KeyError,AttributeError,RecursionError,InvalidOperation):
+        return None
+
+
 def _usage(captures):
     result=None
     for capture in captures:
@@ -218,6 +254,7 @@ def main():
                         dispatched['count']+=1
                 dispatched['request_check']='allowed'
                 response=original_send(client,http_request)
+                if http_request.method!='POST':return response
                 dispatched['http_status']=response.status_code
                 dispatched['retry_after_seconds']=_retry_after(response.headers.get('Retry-After'))
                 capture={'data':bytearray(),'overflow':False}
@@ -229,6 +266,7 @@ def main():
                         capture['data'].extend(chunk)
                 if response.is_stream_consumed:
                     retain(response.content)
+                    capture["complete"]=True
                 else:
                     original_stream=response.stream
                     class MeteredStream(httpx.SyncByteStream):
@@ -236,6 +274,7 @@ def main():
                             for chunk in original_stream:
                                 retain(chunk)
                                 yield chunk
+                            capture["complete"]=True
                         def close(self):original_stream.close()
                     response.stream=MeteredStream()
                 return response
@@ -295,7 +334,7 @@ def main():
         print(json.dumps(response));return 0
     except BaseException as exc:
         print(json.dumps({'ok':False,'dispatched':bool(dispatched['count']),'category':'bridge_failed',
-                          'phase':phase,'error_type':type(exc).__name__,
+                          'zero_receipt':_zero_receipt(captures,dispatched),'phase':phase,'error_type':type(exc).__name__,
                           'http_status':dispatched['http_status'],'retry_after_seconds':dispatched.get('retry_after_seconds'),'request_check':dispatched['request_check'],
                           'result_status':dispatched.get('result_status'),'agent_count':dispatched.get('agent_count'),
                           'failure_reason':dispatched.get('failure_reason'),'error_flags':dispatched.get('error_flags'),

@@ -57,7 +57,7 @@ def assert_no_staging(root):
 def test_app_backup_verify_restore_preserves_rows_ids_pending_state_and_permissions(tmp_path):
     source=app_db(tmp_path);before=rows(source);snapshot=tmp_path/'fixture.aic-backup.zip'
     result=backup.create_backup(source,snapshot,root=tmp_path)
-    assert result['manifest']['metadata']['versions']['taskflow']==[1,2,3]
+    assert result['manifest']['metadata']['versions']['taskflow']==[1,2,3,4]
     assert result['manifest']['metadata']['unresolved_counts']['taskflow_operations.unknown']==1
     assert result['manifest']['metadata']['operator_recovery_required']
     assert backup.verify_backup(snapshot,root=tmp_path)['manifest']==result['manifest']
