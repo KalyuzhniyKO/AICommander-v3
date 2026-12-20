@@ -38,8 +38,8 @@ fi
 python_version=$("$python" -I -c 'import ensurepip, sqlite3, sys, venv; print(*sys.version_info[:2], sep=".")') ||
     fail 'Python needs venv, ensurepip and SQLite. On Ubuntu/Zorin install python3-venv.'
 case "$python_version" in
-    3.11|3.12|3.13|3.14) ;;
-    *) fail 'AICommander requires Python 3.11–3.14.' ;;
+    3.11|3.12|3.13|3.14|3.15) ;;
+    *) fail 'AICommander requires Python 3.11–3.15.' ;;
 esac
 
 node=$(type -P "${AICOMMANDER_NODE:-$HOME/.local/opt/node24/bin/node}" ||
