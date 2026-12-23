@@ -1,4 +1,4 @@
-"""Linux user timer. Check metadata only. Never run inference or clear a hold."""
+"""Linux user timer. Metadata by default, explicit opt-in for free evidence checks."""
 
 import contextlib
 import json
@@ -97,7 +97,7 @@ def settings(path):
     )
 
 
-def renew_accounts(db, policy, clock=None):
+def renew_accounts(db, policy, clock=None, *, validate_only=False):
     db.row_factory = sqlite3.Row
     runtime = RuntimeSpend(db, Settings(spend_policy_file=str(policy)), clock_ms=clock)
     with runtime.ledger._transaction():
@@ -134,7 +134,7 @@ def renew_accounts(db, policy, clock=None):
                 and old["budget_committed_micro_usd"] == 0
             )
             check(not any(old["states"].get(s) for s in ("unknown", "reserved", "dispatched")))
-            if old["deadline_ms"] > runtime.clock():
+            if validate_only or old["deadline_ms"] > runtime.clock():
                 continue
             if name == "runtime.global":
                 scope, tid = "global", None
@@ -190,7 +190,9 @@ def update():
         cfg = settings(candidate)
         agent = HermesDirector(cfg.hermes, cfg.omniroute)
         check(agent.available)
-        guard.verify()
+        auto_probe = os.environ.get("AICOMMANDER_NEMOTRON_AUTO_PROBE") == "1"
+        if not auto_probe:
+            guard.verify()
         now = time.time_ns() // 1000000
         fresh = dict(expected, verified_at_ms=now - 1000, valid_until_ms=now + DAY - 1000)
         candidate.touch(mode=0o600, exist_ok=False)
@@ -207,6 +209,17 @@ def update():
                 and prev["valid_until_ms"] <= prev["verified_at_ms"] + DAY
             )
         with contextlib.closing(sqlite3.connect(DB.as_uri() + "?mode=rw", uri=True)) as db:
+            if auto_probe:
+                def preflight():
+                    # Only local DB checks under the write lock, no network.
+                    db.execute("BEGIN IMMEDIATE")
+                    try:
+                        renew_accounts(db,candidate,validate_only=True)
+                    finally:
+                        db.rollback()
+                sent = guard.refresh_evidence(candidate,preflight)
+                if sent:
+                    print("Verified synthetic zero-cost Nemotron response")
             db.execute("BEGIN IMMEDIATE")
             try:
                 # A reservation may have started while provider metadata was in flight.
@@ -229,7 +242,7 @@ def update():
 def run():
     try:
         # Defer a short active operation without changing its pinned policy.
-        if POL.is_file() and DB.is_file() and not DB.is_symlink():
+        if DB.is_file() and not DB.is_symlink():
             with contextlib.closing(sqlite3.connect(DB.as_uri() + "?mode=ro", uri=True)) as db:
                 if recent_operation(db):
                     return

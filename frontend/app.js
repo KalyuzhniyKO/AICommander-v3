@@ -315,7 +315,10 @@ function renderProjects(selected) {
 async function sendPending() {
   const request = pending;
   let response;
-  try { response = await api(request.path,'POST',request.body); }
+  // A manual Hermes step can take the same 90 s as its automatic counterpart.
+  const modelStep = request.path.startsWith('/taskflow/v2/runs/') &&
+    request.path.endsWith('/commands') && request.body.action === 'step';
+  try { response = await api(request.path,'POST',request.body, modelStep ? 120000 : 15000); }
   catch (error) {
     if (error.httpStatus && error.httpStatus < 500) {
       pending = null;

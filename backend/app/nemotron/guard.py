@@ -1,5 +1,6 @@
 """Single-upstream spend guard for the private OmniRoute Nemotron profile."""
 
+import contextlib
 import hashlib
 import http.client
 import http.server
@@ -100,7 +101,7 @@ def history():
             yield entry
 
 
-def recent_free_success():
+def recent_free_success(max_age=43200):
     # Only the final adjacent pair counts. A later refusal invalidates old proof.
     from collections import deque
 
@@ -114,7 +115,7 @@ def recent_free_success():
     return (
         send.get("event") == "dispatch"
         and result.get("event") == "response"
-        and 0 <= now - result["time"] < 43200
+        and 0 <= now - result["time"] < max_age
         and 0 <= result["time"] - send["time"] <= GUARD_SECONDS
         and type(result.get("status")) is int
         and result["status"] == 200
@@ -129,7 +130,7 @@ def recent_free_success():
     )
 
 
-def verify(deadline=None, *, minimum_requests=1):
+def _metadata(deadline, minimum_requests):
     if deadline is None:
         deadline = time.monotonic() + GUARD_SECONDS
     credential = private(D / "openrouter.key")
@@ -179,7 +180,6 @@ def verify(deadline=None, *, minimum_requests=1):
                     type(e[0].get(k)) in (int, float) and 0 < e[0][k] <= 100
                     for k in ("uptime_last_5m", "uptime_last_30m")
                 )
-                and recent_free_success()
             )
         )
     )
@@ -189,6 +189,12 @@ def verify(deadline=None, *, minimum_requests=1):
     )
     price(e[0]["pricing"])
     check(e[0]["max_prompt_tokens"] >= 65536 and e[0]["max_completion_tokens"] >= 2048)
+    return credential, e[0]["status"], q["remaining"]
+
+
+def verify(deadline=None, *, minimum_requests=1):
+    credential, status, _ = _metadata(deadline, minimum_requests)
+    check(status == 0 or recent_free_success())
     return credential
 
 
@@ -285,6 +291,70 @@ def prepare(d):
     return b
 
 
+@contextlib.contextmanager
+def _serial(deadline):
+    # Serialize the timer and HTTP processes, including history and quota checks.
+    if os.name != "posix":
+        yield
+        return
+    import fcntl
+
+    with (D / "dispatch.lock").open("a") as stream:
+        while True:
+            try:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                time.sleep(min(0.1, remaining(deadline)))
+        yield
+
+
+def refresh_evidence(candidate, before_probe):
+    """Timer only. A private candidate never authorizes arbitrary HTTP traffic."""
+    check(os.environ.get("AICOMMANDER_NEMOTRON_AUTO_PROBE") == "1")
+    deadline = time.monotonic() + GUARD_SECONDS
+    with _serial(deadline):
+        credential, status, available = _metadata(deadline, 1)
+        if status == 0 or recent_free_success(11 * 3600):
+            return False
+        now = int(time.time())
+        probes = 0
+        local = 0
+        latest = 0
+        for entry in history():
+            check(entry["time"] <= now)
+            if entry["event"] != "dispatch":
+                continue
+            today = entry["time"] >= now - now % 86400
+            local += today
+            if entry.get("probe") is True:
+                probes += today
+                latest = max(latest, entry["time"])
+        if (
+            available < 2
+            or local >= 49
+            or probes >= 3
+            or (latest and now - latest < 3600)
+        ):
+            check(recent_free_success())
+            return False
+        check(not (D / "unresolved").exists())
+        policy_gate(candidate)
+        before_probe()
+        d = dict(
+            model=MODEL,
+            messages=[dict(role="user", content="Reply with OK only.")],
+            max_tokens=128,
+        )
+        payload = json.loads(prepare(d))
+        payload["reasoning"] = {"enabled": False}
+        code, _ = _send(
+            d, json.dumps(payload).encode(), deadline, credential, candidate=candidate
+        )
+        check(code == 200 and recent_free_success())
+        return True
+
+
 def dispatch(d, deadline=None):
     if deadline is None:
         deadline = time.monotonic() + GUARD_SECONDS
@@ -296,10 +366,16 @@ def dispatch(d, deadline=None):
             stream=bool(d.get("stream")),
         )
         return 403, {"error": {"message": "Guard closed"}}
+    with _serial(deadline):
+        check(not (D / "unresolved").exists())
+        policy_gate()
+        credential = verify(deadline)
+        return _send(d, b, deadline, credential)
+
+
+def _send(d, b, deadline, credential, *, candidate=None):
     lock = D / "unresolved"
     check(not lock.exists())
-    policy_gate()
-    credential = verify(deadline)
     digest = hashlib.sha256(b).hexdigest()
     now = int(time.time())
     recent = []
@@ -311,7 +387,10 @@ def dispatch(d, deadline=None):
         sum(x["time"] >= now - now % 86400 for x in recent) < 50
         and sum(x["time"] >= now - 60 for x in recent) < 20
     )
-    policy_gate()
+    if candidate is None:
+        policy_gate()
+    else:
+        policy_gate(candidate)
     check((D / "enabled").is_file() and credential == private(D / "openrouter.key"))
     remaining(deadline)
     with lock.open("x") as f:
@@ -319,6 +398,7 @@ def dispatch(d, deadline=None):
     event(
         "dispatch",
         digest=digest,
+        probe=candidate is not None,
         output_limit=json.loads(b)["max_tokens"],
         schema="response_format" in d,
         stream=bool(d.get("stream")),
@@ -362,6 +442,21 @@ def dispatch(d, deadline=None):
         and 0 <= pi <= 65536
         and 0 <= po <= json.loads(b)["max_tokens"]
     )
+    if candidate is not None:
+        # A usage-only or malformed response must not refresh availability.
+        choices = rows[0].get("choices")
+        good = (
+            good
+            and pi > 0
+            and po > 0
+            and isinstance(choices, list)
+            and len(choices) == 1
+            and isinstance(choices[0], dict)
+            and choices[0].get("finish_reason") == "stop"
+            and isinstance(choices[0].get("message"), dict)
+            and isinstance(choices[0]["message"].get("content"), str)
+            and bool(choices[0]["message"]["content"].strip())
+        )
     event(
         "response",
         status=status,

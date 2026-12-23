@@ -326,8 +326,9 @@ def test_revalidation_before_post_and_actual_zero_cost(tmp_path, monkeypatch, me
 
 
 @pytest.mark.skipif(__import__("os").name != "posix", reason="Linux user-service file permissions")
+@pytest.mark.parametrize('bootstrap',[False, True])
 def test_published_policy_rechecks_template_and_preserves_fresh_window(
-    tmp_path, monkeypatch, metadata
+    tmp_path, monkeypatch, metadata, bootstrap
 ):
     from backend.app.taskflow.hermes_config import HermesConfig
 
@@ -370,6 +371,34 @@ def test_published_policy_rechecks_template_and_preserves_fresh_window(
         f = tmp_path / name
         f.write_text(v)
         f.chmod(0o600)
+    monkeypatch.delenv("AICOMMANDER_NEMOTRON_AUTO_PROBE",raising=False)
+    if bootstrap:
+        monkeypatch.setattr(guard,'D',tmp_path)
+        metadata[0]['free_model_daily_requests'].update(used=0,remaining=50)
+        metadata[2].update(status=-2,uptime_last_5m=100,uptime_last_30m=95)
+        (tmp_path/'events.jsonl').touch()
+        def send(*args,**kwargs):
+            # Never publish the temporary policy or hold a writer lock over inference.
+            assert not pol.exists()
+            with closing(connect(db)) as other:
+                other.execute('BEGIN IMMEDIATE')
+                other.rollback()
+            return 200,json.dumps(dict(model=MODEL,provider='Nvidia',
+                choices=[dict(message=dict(content='OK'),finish_reason='stop')],
+                usage=dict(prompt_tokens=4,completion_tokens=1,cost=0))).encode()
+        post=Mock(side_effect=send)
+        monkeypatch.setattr(guard,'request',post)
+        with pytest.raises(SystemExit):
+            renew.run()
+        post.assert_not_called()
+        monkeypatch.setenv("AICOMMANDER_NEMOTRON_AUTO_PROBE","1")
+        renew.run()
+        profile.policy_gate()
+        renew.run()
+        assert post.call_count==1
+        with closing(connect(db)) as other:
+            assert other.execute("select count(*) from spend_permissions").fetchone()[0]==0
+        return
     renew.run()
     profile.policy_gate()
     old = pol.read_bytes()
@@ -493,3 +522,110 @@ def test_batch_requires_three_remaining(metadata):
         guard.verify(minimum_requests=3)
     key['free_model_daily_requests'].update(used=47,remaining=3)
     guard.verify(minimum_requests=3)
+
+
+@pytest.fixture
+def probe(tmp_path,metadata,monkeypatch):
+    key,price,ep=metadata
+    key['free_model_daily_requests'].update(used=0, remaining=50)
+    ep.update(status=-2,uptime_last_5m=90,uptime_last_30m=95)
+    monkeypatch.setenv('AICOMMANDER_NEMOTRON_AUTO_PROBE','1')
+    monkeypatch.setattr(guard,'D',tmp_path)
+    (tmp_path/'enabled').touch()
+    (tmp_path/'events.jsonl').touch()
+    monkeypatch.setattr(guard,'policy_gate',lambda *a:None)
+    post=Mock(return_value=(200,json.dumps(dict(model=MODEL,provider='Nvidia',
+        choices=[dict(message=dict(content='OK'),finish_reason='stop')],
+        usage=dict(prompt_tokens=5,completion_tokens=1,cost=0))).encode()))
+    monkeypatch.setattr(guard,'request',post)
+    now=[86400*20000+50000]
+    monkeypatch.setattr(time,'time',lambda:now[0])
+    return now,post
+
+
+def test_probe_preserves_dispatch_gate_and_renews_only_when_due(probe,metadata,tmp_path):
+    now,post=probe
+    before=Mock()
+    candidate=tmp_path/'candidate'
+    with pytest.raises(ValueError):
+        guard.dispatch({**body(),'probe':True})
+    post.assert_not_called()
+    assert guard.refresh_evidence(candidate,before)
+    before.assert_called_once_with()
+    assert post.call_args.args[0]=='chat/completions'
+    payload=json.loads(post.call_args.args[1])
+    assert payload['messages']==[{'role':'user','content':'Reply with OK only.'}]
+    assert payload['max_tokens']==128 and payload['model']==MODEL
+    assert payload['provider']['only']==['nvidia']
+    assert payload['provider']['allow_fallbacks'] is False
+    assert not any(payload['provider']['max_price'].values())
+    assert guard.recent_free_success()
+    now[0]+=11*3600-1
+    assert not guard.refresh_evidence(candidate,before)
+    now[0]+=1
+    assert guard.refresh_evidence(candidate,before)
+    assert post.call_count==2
+    now[0]+=13*3600
+    assert not guard.recent_free_success()
+    assert guard.refresh_evidence(candidate,before)
+    assert post.call_count==3
+    metadata[2]['status']=0
+    now[0]+=86400
+    assert not guard.refresh_evidence(candidate,before)
+    assert post.call_count==3
+
+
+@pytest.mark.parametrize('case',['off','unknown','overrun','expired','price','paid','vendor','status','uptime','missing','last','day','minute','cooldown','cap','withdrawn','unresolved','clock'])
+def test_no_probe_on_unverified_state(probe,metadata,tmp_path,monkeypatch,case):
+    now,post=probe
+    key,price,ep=metadata
+    gate=Mock()
+    if case=='off':monkeypatch.delenv('AICOMMANDER_NEMOTRON_AUTO_PROBE')
+    if case in ('overrun','unknown'):gate.side_effect=ValueError(case)
+    if case=='expired':key['expires_at']='2001-01-01T00:00:00Z'
+    if case=='price':price['request']='0.001'
+    if case=='paid':key['limit']=1
+    if case=='vendor':ep['tag']='other'
+    if case=='status':ep['status']=-1
+    if case=='uptime':ep['uptime_last_5m']=0
+    if case=='last':key['free_model_daily_requests'].update(used=49,remaining=1)
+    if case=='day':
+        for _ in range(49):guard.event('dispatch')
+        now[0]+=3601
+    if case=='minute':
+        for _ in range(20):guard.event('dispatch')
+    if case=='cap':
+        for _ in range(3):guard.event('dispatch',probe=True)
+        now[0]+=3601
+    if case=='cooldown':guard.event('rate_limited',retry_until=now[0]+60)
+    if case=='clock':
+        guard.event('dispatch')
+        now[0]-=1
+    if case=='missing':(tmp_path/'events.jsonl').unlink()
+    if case=='withdrawn':(tmp_path/'enabled').unlink()
+    if case=='unresolved':(tmp_path/'unresolved').touch()
+    with pytest.raises(ValueError):
+        guard.refresh_evidence(tmp_path/'candidate',gate)
+    post.assert_not_called()
+
+
+@pytest.mark.parametrize('case',['timeout','paid','wrong_provider','429','empty','truncated','no_choice'])
+def test_probe_failure_cannot_be_replayed(probe,tmp_path,case):
+    now,post=probe
+    if case=='timeout':post.side_effect=TimeoutError()
+    if case=='429':post.return_value=(429,b'')
+    if case in ('paid','wrong_provider','empty','truncated','no_choice'):
+        row=json.loads(post.return_value[1])
+        if case=='paid':row['usage']['cost']=1
+        if case=='wrong_provider':row['provider']='other'
+        if case=='truncated':row['choices'][0]['finish_reason']='length'
+        if case=='no_choice':row.pop('choices')
+        if case=='empty':row['usage']['completion_tokens']=0
+        post.return_value=200,json.dumps(row).encode()
+    for _ in range(2):
+        with pytest.raises((TimeoutError,ValueError)):
+            guard.refresh_evidence(tmp_path/'candidate',lambda:None)
+        now[0]+=300
+    assert post.call_count==1
+    assert (tmp_path/'unresolved').exists()==(case!='429')
+    assert not guard.recent_free_success()
