@@ -32,3 +32,20 @@ capabilities/cancel and unknown-operation barriers. Code/QA flags stay false.
 This is not live Zorin, device or code-review acceptance. A public documentation
 check does not establish gateway pricing/caps. No working spending policy or live
 models were enabled. Full code/QA/reviewer/PR integration remains dependent work.
+
+## Auto-plan and revisions
+
+Select Hermes, create a run and choose **Auto-plan (free only)**. Keep the tab open. The initial plan uses an analyst, a plan author and a reviewer. Selecting an architect adds one call. By default the panel stops after the review.
+
+1. Select **Revise after review** before starting to opt in. For a saved `revise` verdict, select the latest run and choose **Revise and review**.
+2. Each revision is a separate run. The analyst and author receive the prior document and findings as data. The reviewer receives the new requirements and plan without the previous verdict. Each pass uses three calls and omits the optional architect.
+3. One panel invocation allows up to three revisions, at most nine additional calls. The panel stops on `approve`, the third `revise`, an error or insufficient quota. Stop prevents the next step. An in-flight request can still finish. Closing the tab ends browser orchestration. After stopping, use **Next step** to continue a saved revision. The server restores the parent review binding and keeps free-only checks active.
+4. Inspect the latest document and review. The reviewer leaves `owner_decision=pending`. Only the owner accepts or rejects the plan. This loop does not run code, QA, publication or deployment.
+
+Revisions require the [dedicated Nemotron Free profile](NEMOTRON_FREE.en.md). Each pass checks capacity for three requests, token budgets in all three scopes, outstanding holds, gateway history, policy validity and provider metadata. Capacity can change between steps. Normal spend controls still run before each dispatch. Uncertain delivery, nonzero charges or missing USD evidence stop the loop. Inspect the ledger before starting again and preserve its history.
+
+### Contract and offline verification
+
+The panel requires `free_auto_planning_version=1` and existing owner protections. `POST /taskflow/v2/runs/{id}/revise` accepts only `expected_version` for the latest run with a revision request. It creates a child without invoking a model. `POST /taskflow/v2/runs/{id}/auto-command` accepts `start` and `step` with a version and idempotency key. The revision count is per panel invocation. The server independently checks each step, parent review binding and spending.
+
+Run `python -m pytest -q tests/test_revision.py tests/test_nemotron_free.py` offline. On POSIX with Chromium installed, run `RUN_UI_TESTS=1 python -m pytest -q tests/ui/test_hermes_owner_controls.py`. Tests use temporary databases and synthetic transport.

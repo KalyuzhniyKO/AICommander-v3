@@ -40,7 +40,7 @@ The timer checks for in-flight operations again inside the write transaction. Th
    BYOK. Restrict it to NVIDIA and `nvidia/nemotron-3.5-super-vl:free`.
    Each POST rechecks price, availability, capabilities, quota and expiry.
    The request pins NVIDIA, disables fallback and sets all price caps to zero.
-   Output is capped at 768 tokens or 2048 for the strict review schema.
+   Output is capped at 768 tokens by default and 2048 for recognized strict Hermes role schemas. For these schemas the guard disables additional reasoning.
 3. In the dedicated `omniroute-nemotron.service` on 127.0.0.1:24352 disable
    auto routing, fallbacks and retries. Restrict the local panel key to
    `openrouter/nvidia/nemotron-3.5-super-vl:free`. Keep one self-hosted providers
@@ -99,3 +99,11 @@ clear an unknown outcome or an overrun.
 
 Run `python -m pytest -q tests/test_nemotron_free.py` with synthetic metadata
 and temporary SQLite. The tests do not prove live account access.
+
+## Endpoint status and the local log
+
+Status `0` follows normal checks. For `-2` the guard additionally requires positive 5- and 30-minute uptime of at most 100%, no unresolved dispatch and a final adjacent dispatch/response pair in the dedicated local log. The response must be less than 12 hours old, within 60 seconds of dispatch, HTTP 200, verified for NVIDIA and the model, with zero cost and bounded token counts. A later refusal invalidates the pair. All other status codes block dispatch.
+
+This local availability rule does not classify the provider's status code or prove today's price. The guard repeats model, tariff, account, quota and fallback checks on every request. If the evidence expires and the status stays `-2`, the route closes. The timer sends no test inference. Do not fabricate history or reset a hold. Wait for normal status and successful renewal.
+
+See [Hermes review controls](HERMES_OWNER_CONTROLS.en.md) for the three-call preflight.
