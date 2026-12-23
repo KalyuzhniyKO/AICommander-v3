@@ -206,6 +206,14 @@ def create_revision(conn, agent, rid, version):
     return result
 
 
+def is_revision(conn, rid):
+    row = conn.execute(
+        "SELECT director_binding FROM taskflow_runs WHERE id=? AND director_mode='hermes'",
+        (rid,),
+    ).fetchone()
+    return bool(row and row["director_binding"].startswith("revision1:"))
+
+
 def for_run(conn, agent, rid):
     flow = Taskflow(conn, agent, mode="hermes")
     row = flow._run(rid)

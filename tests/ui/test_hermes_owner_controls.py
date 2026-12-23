@@ -212,3 +212,36 @@ def test_bound_auto_review(owner_page, monkeypatch, requested, cycles):
     assert snap['owner_decision']=='pending' and snap['status']=='awaiting_owner'
     assert snap['artifacts'][-1]['content']['verdict']==('approve' if requested==1 else 'revise')
     expect(page.locator('#runSelect option')).to_have_count(cycles)
+
+
+def test_resume_revision_with_manual_step(owner_page,monkeypatch):
+    from backend.app.taskflow import revisions, hermes_api
+    page,expect,calls=owner_page
+    calls.revision_count=1
+    monkeypatch.setattr(revisions.profile,'PUBLIC','fixture/planner')
+    monkeypatch.setattr(revisions,'quota',lambda *_:None)
+    page.locator('#newRun').click()
+    expect(page.locator('#autoPlan')).to_be_enabled()
+    page.locator('#autoPlan').click()
+    expect(page.locator('#approveTask')).to_be_enabled()
+    path='/taskflow/v2/runs/'
+    parent=path+page.locator('#runSelect').input_value()
+    version=page.request.get(parent).json()['version']
+    headers={'X-AICommander-Request':'1'}
+    response=page.request.post(parent+'/revise',headers=headers,data={'expected_version':version})
+    assert response.status==200
+    current=response.json()
+    child=path+str(current['run_id'])
+    original=hermes_api.FreePlanningSpend.route
+    used=[]
+    def checked(self,*args,**kwargs):
+        used.append(True)
+        return original(self,*args,**kwargs)
+    monkeypatch.setattr(hermes_api.FreePlanningSpend,'route',checked)
+    for action in ('start','step'):
+        response=page.request.post(child+'/commands',headers=headers,data={
+            'action':action,'idempotency_key':'manual-'+action,'expected_version':current['version']})
+        assert response.status==200,response.text()
+        current=response.json()
+    assert used and current['steps_done']==1 and current['artifacts'][0]['role']=='analyst'
+    assert calls==['analyst','developer','reviewer','analyst']

@@ -85,6 +85,9 @@ def create_hermes_router(repository_dependency, settings_getter):
 
     @router.post('/runs/{run_id}/commands',response_model=HermesRunSnapshot)
     def command(run_id:int,payload:Command,repo:Repository=Depends(repository_dependency)):
+        # Reopened revisions retain their input binding and free-only checks.
+        if payload.action=='step' and revisions.is_revision(repo.conn,run_id):
+            return auto_command(run_id,AutoCommand(**payload.model_dump()),repo)
         return invoke(repo,'apply',run_id,payload)
 
     @router.post('/runs/{run_id}/revise',response_model=HermesRunSnapshot)
