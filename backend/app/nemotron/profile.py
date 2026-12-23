@@ -93,8 +93,8 @@ def pinned_template():
     return expected
 
 
-def policy_gate():
-    policy = json.loads(private(POL))
+def policy_gate(path=None):
+    policy = json.loads(private(POL if path is None else path))
     start, end = policy.pop("verified_at_ms"), policy.pop("valid_until_ms")
     now = time.time_ns() // 1_000_000
     check(

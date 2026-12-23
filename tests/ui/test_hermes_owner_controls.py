@@ -245,3 +245,19 @@ def test_resume_revision_with_manual_step(owner_page,monkeypatch):
         current=response.json()
     assert used and current['steps_done']==1 and current['artifacts'][0]['role']=='analyst'
     assert calls==['analyst','developer','reviewer','analyst']
+
+
+def test_manual_step_outlives_regular_panel_timeout(owner_page):
+    page,expect,calls=owner_page
+    create_start(page,expect)
+    # The browser waits while the server has already committed exactly one result.
+    def delayed(route):
+        response=route.fetch()
+        assert response.ok
+        time.sleep(16)
+        route.fulfill(response=response)
+    page.route('**/taskflow/v2/runs/*/commands',delayed)
+    page.locator('#stepTask').click()
+    expect(page.locator('#artifacts > details')).to_have_count(1,timeout=25000)
+    expect(page.locator('#retryRequest')).to_be_hidden()
+    assert calls==['analyst']

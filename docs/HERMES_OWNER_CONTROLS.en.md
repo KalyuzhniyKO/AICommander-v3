@@ -2,6 +2,8 @@
 
 [Русский](HERMES_OWNER_CONTROLS.md)
 
+A manual Hermes model step now waits up to 120 seconds, matching auto-plan. Other manual commands keep the 15-second timeout. If a response is lost, check saved operations and reuse the same command key.
+
 The panel now manages existing Hermes v2 **planning** after runtime spending gates:
 new run, optional Architect/step limit, start/resume, an explicit model step,
 pause/cancel and saved-plan approval/rejection. No second Director or code executor.
