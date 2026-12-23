@@ -33,12 +33,16 @@ def planner_app(tmp_path,monkeypatch):
                    'reported_cost_unit':'usd','fixed_route_verified':True,'billing_categories_verified':True,'provider_caps_verified':True,
                    'max_output_tokens':64,'timeout_seconds':2}]}),encoding='utf-8')
     monkeypatch.setattr(main,'settings',replace(main.settings,hermes=cfg,omniroute=omni,spend_policy_file=str(policy)))
-    calls=[]
+    class Calls(list):
+        revision_count=0
+    calls=Calls()
     def rpc(config,payload,cancelled):
         calls.append(payload['role'])
         content={'analyst':{'objective':'Synthetic planning','acceptance_criteria':['Validate a fixture quantity']},
                  'architect':{'components':['Fixture validation boundary']},'developer':{'steps':['Prepare the fixture implementation plan']},
                  'reviewer':{'verdict':'approve','findings':['Planning fixture only; no code or QA execution']}}[payload['role']]
+        if payload['role']=='reviewer' and calls.count('reviewer') <= getattr(calls,'revision_count',0):
+            content={'verdict':'revise','findings':['Correct the fixture calculation']}
         return {'ok':True,'summary':json.dumps(content),'usage':{'prompt_tokens':1,'completion_tokens':1,'cost':0},
             'provenance':{'origin':'hermes','operation_id':payload['operation_id'],'model_id':config.model,'provider':'custom',
                 'route':'omniroute','sdk_commit':config.expected_commit,'parent_session_id':'fixture-parent','child_session_id':'fixture-child',
@@ -188,3 +192,23 @@ def test_inventory_controls_fail_closed(owner_page,monkeypatch):
     expect(page.locator('#inventoryEvidence')).to_contain_text('Пилот отключён')
     expect(page.locator('#inventoryNext')).to_be_hidden()
     assert len(calls)==3
+
+
+@pytest.mark.parametrize('requested,cycles', [(1,2),(5,4)])
+def test_bound_auto_review(owner_page, monkeypatch, requested, cycles):
+    from backend.app.taskflow import revisions
+    page,expect,calls=owner_page
+    calls.revision_count=requested
+    monkeypatch.setattr(revisions.profile,'PUBLIC','fixture/planner')
+    monkeypatch.setattr(revisions,'quota',lambda *_:None)
+    page.locator('#newRun').click()
+    expect(page.locator('#autoPlan')).to_be_enabled()
+    page.locator('#autoRevision').check()
+    page.locator('#autoPlan').click()
+    expect(page.locator('#approveTask')).to_be_enabled(timeout=20000)
+    assert calls==['analyst','developer','reviewer']*cycles
+    rid=page.locator('#runSelect').input_value()
+    snap=page.request.get('/taskflow/v2/runs/'+rid).json()
+    assert snap['owner_decision']=='pending' and snap['status']=='awaiting_owner'
+    assert snap['artifacts'][-1]['content']['verdict']==('approve' if requested==1 else 'revise')
+    expect(page.locator('#runSelect option')).to_have_count(cycles)

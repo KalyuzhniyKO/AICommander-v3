@@ -1,5 +1,7 @@
 # AICommander 3.0 — виртуальная команда ИИ-разработчиков
 
+[Автоплан и ревью Hermes](docs/HERMES_OWNER_CONTROLS.md) · [Nemotron Free](docs/NEMOTRON_FREE.md)
+
 
 ## Проверенное обновление — 4 ноября 2026
 

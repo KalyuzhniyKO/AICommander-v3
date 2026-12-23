@@ -100,7 +100,7 @@ class Taskflow:
             raise FlowError("task_not_found", "Задача не найдена", 404)
         return task['description']
 
-    def create(self, task_id, request: CreateRun):
+    def create(self, task_id, request: CreateRun, *, before_insert=None):
         key, fingerprint = digest(request.idempotency_key), digest(request.model_dump())
         with self.transaction(write=True):
             self._task(task_id)
@@ -109,6 +109,8 @@ class Taskflow:
                 if old['creation_request_hash'] != fingerprint:
                     raise FlowError("idempotency_conflict", "Ключ уже использован с другим запросом")
                 return self._snapshot(old['id'])
+            if before_insert is not None:
+                before_insert()
             binding=getattr(self.director,'binding','') if self.mode=='hermes' else ''
             cur = self.conn.execute("INSERT INTO taskflow_runs(task_id,status,max_steps,creation_key_hash,creation_request_hash,director_mode,director_binding) VALUES(?,'planned',?,?,?,?,?)", (task_id,request.max_steps,key,fingerprint,self.mode,binding))
             run_id = cur.lastrowid

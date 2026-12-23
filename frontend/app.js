@@ -1,3 +1,4 @@
+let autoPlan = null;
 let mode = 'mock', operations = [], operationError = false, hermesCapabilities = null, hermesHistoryReady = false;
 const isHermes = () => mode === 'hermes';
 const flowRoot = () => isHermes() ? '/taskflow/v2' : '/taskflow';
@@ -50,10 +51,25 @@ const stageRoleName = role => !isHermes() && role === 'developer'
 const stageCompletionName = stage => !isHermes() && stage.role === 'developer' && stage.status === 'completed'
   ? (panelLocale.language === 'en' ? 'Plan ready' : 'План готов')
   : label(stage.status);
+function needsRevision(r) {
+  return r?.status==='awaiting_owner' && r.owner_decision==='pending' &&
+    r.artifacts?.at(-1)?.role==='reviewer' && r.artifacts.at(-1).content.verdict==='revise';
+}
 function controls() {
   const locked = busy || Boolean(pending), state = run?.status;
   const manage = !isHermes() || modelPlanning(), owner = !isHermes() || ownerPlanning();
   const unresolved = isHermes() && unsettled();
+  const automatic = isHermes() && manage && hermesCapabilities?.free_auto_planning_version === 1;
+  el('autoPlan').hidden = !automatic;
+  const revise = automatic && needsRevision(run);
+  el('revisionOption').hidden = !automatic || !['planned','running'].includes(state);
+  el('autoRevision').disabled = locked;
+  el('revisionLabel').textContent = autoCopy('Исправлять по ревью (до 9 дополнительных бесплатных запросов)', 'Revise after review (up to 9 extra free calls)');
+  el('autoPlan').disabled = locked || unresolved || (!revise && (!['planned','running'].includes(state) || run.steps_done >= run.max_steps));
+  el('stopAutoPlan').hidden = !autoPlan;
+  el('stopAutoPlan').disabled = !autoPlan || autoPlan.stopped;
+  el('autoPlan').textContent = revise ? autoCopy('Исправить и перепроверить (до 9 бесплатных запросов)', 'Revise and review (up to 9 free calls)') : autoCopy('Автоплан (только бесплатно)', 'Auto-plan (free only)');
+  el('stopAutoPlan').textContent = autoCopy('Остановить автоплан', 'Stop auto-plan');
   el('flowMode').disabled = locked;
   el('processActionsHeading').parentElement.classList.toggle('hermes-actions', isHermes() && !manage);
   el('projectSelect').disabled = locked;
@@ -240,6 +256,10 @@ function renderProgress() {
 }
 
 function renderDetail() {
+  if (!autoPlan) {
+    el('autoRevision').checked = false;
+    el('autoPlanStatus').hidden = true;
+  }
   window.panelCurrentTaskId=task?.id??null;
   window.panelCurrentRunId=run?.run_id??null;
   window.panelExecutionMode=mode;
@@ -345,6 +365,78 @@ el('includeArchitect').onchange = () => { if (el('includeArchitect').checked && 
 function command(actionName) {
   return mutate(`${flowRoot()}/runs/${run.run_id}/commands`, {action:actionName,expected_version:run.version,reason:el('commentText').value});
 }
+function autoCopy(ru, en) { return panelLocale.language === 'en' ? en : ru; }
+function autoNotice(text) {
+  el('autoPlanStatus').hidden = false;
+  el('autoPlanStatus').textContent = text;
+}
+function stopAutoPlan() {
+  if (autoPlan) { autoPlan.stopped = true; controls(); }
+}
+window.addEventListener('pagehide', stopAutoPlan);
+el('stopAutoPlan').onclick = () => {
+  stopAutoPlan();
+  autoNotice(autoCopy('Следующий шаг не будет отправлен. Уже отправленный шаг может завершиться.',
+                       'No new step will be sent. An in-flight step can still finish.'));
+};
+el('autoPlan').onclick = () => action(async () => {
+  if (!isHermes() || !modelPlanning() || hermesCapabilities?.free_auto_planning_version !== 1 ||
+      !run || unsettled() || (!needsRevision(run) && !['planned','running'].includes(run.status))) return;
+  const fix = needsRevision(run) || el('autoRevision').checked;
+  el('autoRevision').checked = false;
+  const job = {stopped:false, taskId:task.id, runId:run.run_id};
+  autoPlan = job;
+  controls();
+  const root = `/taskflow/v2/runs/${job.runId}`;
+  const deadline = Date.now() + 5 * 60 * 1000;
+  const limit = Math.min(4, run.max_steps - run.steps_done);
+  let snapshot = run;
+  async function send(command) {
+    if (job.stopped || Date.now() >= deadline) return null;
+    return api(`${root}/auto-command`,'POST',
+      {action:command,expected_version:snapshot.version,idempotency_key:crypto.randomUUID()}, Math.min(120000, deadline - Date.now()));
+  }
+  try {
+    autoNotice(autoCopy('Автоплан запущен. Страницу нужно оставить открытой.',
+                        'Auto-plan started. Keep this page open.'));
+    if (snapshot.status === 'planned') snapshot = await send('start') || snapshot;
+    for (let count = 0; count < limit && snapshot.status === 'running'; count++) {
+      const response = await send('step');
+      if (!response || job.stopped) break;
+      if (response.steps_done !== snapshot.steps_done + 1)
+        throw new Error(autoCopy('Шаг не завершён. Автоплан остановлен без повтора.',
+                                 'Step did not complete. Auto-plan stopped without retrying.'));
+      // Never continue from a replayed or externally advanced snapshot.
+      const [latest, history] = await Promise.all([api(root), api(`${root}/operations`)]);
+      if (latest.version !== response.version || history.some(op => ['running','result_ready','unknown'].includes(op.state))) {
+        throw new Error(autoCopy('Состояние изменилось или исход неизвестен. Автоплан остановлен.',
+                                 'State changed or an outcome is unknown. Auto-plan stopped.'));
+      }
+      snapshot = latest;
+      autoNotice(autoCopy(`Шагов: ${snapshot.steps_done}/${snapshot.max_steps}.`,
+                          `Steps: ${snapshot.steps_done}/${snapshot.max_steps}.`));
+    }
+    if (fix && needsRevision(snapshot) && !job.stopped) {
+      snapshot = await reviseUntilReviewed(snapshot,job,api,(n,r) =>
+        autoNotice(autoCopy(`Исправление ${n}/3. Процесс №${r.run_id}, шагов ${r.steps_done}/3`,
+                            `Revision ${n}/3. Run #${r.run_id}, steps ${r.steps_done}/3`)));
+    }
+    if (!job.stopped) autoNotice(needsRevision(snapshot)
+      ? autoCopy('Ревьюер запросил исправления. Проверьте замечания.', 'Reviewer requested changes. Check findings.')
+      : snapshot.status === 'awaiting_owner' && snapshot.artifacts.at(-1)?.content?.verdict==='approve'
+      ? autoCopy('Ревьюер одобрил план. Решение владельца ожидается.', 'Reviewer approved. Owner decision pending.')
+      : autoCopy('Автоплан остановлен. Проверь состояние процесса.', 'Auto-plan stopped. Check the run state.'));
+  } catch (error) {
+    autoNotice(autoCopy('Автоплан остановлен. Автоповтора нет; проверь историю перед новым запуском.',
+                        'Auto-plan stopped. No automatic retry; check the history before restarting.'));
+    throw error;
+  } finally {
+    try { await selectTask(job.taskId, job.runId); }
+    catch (_) { autoNotice(autoCopy('Обновите состояние процесса.', 'Refresh the run status.')); }
+    finally { autoPlan = null; }
+    controls();
+  }
+});
 el('runTask').onclick = () => action(() => command(run.status === 'planned' ? 'start' : 'resume'), true);
 el('stepTask').onclick = () => action(() => command('step'), true);
 el('pauseTask').onclick = () => action(() => command('block'), true);

@@ -451,3 +451,45 @@ def test_upstream_uses_remaining_budget(monkeypatch):
         guard.request("chat/completions", b"{}", deadline=160)
     client.assert_called_once_with("openrouter.ai", timeout=36)
     assert client.return_value.request.call_count == 1
+
+def test_precise_minus_two_gate(metadata,monkeypatch,tmp_path):
+    k,price,ep=metadata
+    import time
+    monkeypatch.setattr(guard,"D",tmp_path)
+    ep.update(status=-2,uptime_last_5m=80,uptime_last_30m=90)
+    with pytest.raises(ValueError):guard.verify()
+    def receipt(age=0,**kw):
+        now=int(time.time())-age
+        rows=[dict(time=now-1,event="dispatch",output_limit=100),dict(time=now,event="response",status=200,input_tokens=2,output_tokens=1,verified=True,zero=True,nvidia=True,model_ok=True)]
+        rows[1].update(kw)
+        (tmp_path/"events.jsonl").write_text("\n".join(map(json.dumps,rows)))
+    for changes in (dict(age=43201),dict(age=-60),dict(zero=False),dict(verified=False),dict(nvidia=False),dict(model_ok=False)):
+        receipt(**changes)
+        with pytest.raises(ValueError):guard.verify()
+    receipt()
+    guard.verify()
+    for code in [-1,-3,-5,-10,False]:
+        ep["status"]=code
+        with pytest.raises(ValueError):guard.verify()
+    ep["status"]=-2
+    price["request"]="0.01"
+    with pytest.raises(ValueError):guard.verify()
+
+def test_role_budget():
+    from backend.app.taskflow.hermes import output_schema
+    for role in ('analyst','architect','developer','reviewer'):
+        req=body()
+        req['response_format']=dict(type='json_schema',json_schema=dict(name='role_artifact',strict=True,schema=output_schema(role)))
+        prepared=json.loads(guard.prepare(req))
+        assert prepared['max_tokens']==2048 and prepared['reasoning']=={'enabled':False}
+        assert prepared['provider']['allow_fallbacks'] is False
+        assert prepared['provider']['only']==['nvidia']
+        assert not any(prepared['provider']['max_price'].values())
+
+
+def test_batch_requires_three_remaining(metadata):
+    key,_,_=metadata
+    with pytest.raises(ValueError):
+        guard.verify(minimum_requests=3)
+    key['free_model_daily_requests'].update(used=47,remaining=3)
+    guard.verify(minimum_requests=3)

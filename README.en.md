@@ -1,5 +1,7 @@
 # AICommander 3.0 — Virtual AI Development Team
 
+[Hermes auto-plan and review](docs/HERMES_OWNER_CONTROLS.en.md) · [Nemotron Free](docs/NEMOTRON_FREE.en.md)
+
 
 ## Verified update — 4 November 2026
 

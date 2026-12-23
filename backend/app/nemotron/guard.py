@@ -90,7 +90,46 @@ def price(p):
     check(all(Decimal(str(v)) == 0 for v in p.values()))
 
 
-def verify(deadline=None):
+def history():
+    log = D / "events.jsonl"
+    check(log.is_file() and not log.is_symlink())
+    with log.open(encoding="utf-8") as events:
+        for line in events:
+            entry = json.loads(line)
+            check(isinstance(entry, dict) and type(entry.get("time")) is int)
+            yield entry
+
+
+def recent_free_success():
+    # Only the final adjacent pair counts. A later refusal invalidates old proof.
+    from collections import deque
+
+    if (D / "unresolved").exists():
+        return False
+    pair = deque(history(), maxlen=2)
+    if len(pair) != 2:
+        return False
+    send, result = pair
+    now = int(time.time())
+    return (
+        send.get("event") == "dispatch"
+        and result.get("event") == "response"
+        and 0 <= now - result["time"] < 43200
+        and 0 <= result["time"] - send["time"] <= GUARD_SECONDS
+        and type(result.get("status")) is int
+        and result["status"] == 200
+        and all(
+            result.get(k) is True for k in ("nvidia", "model_ok", "verified", "zero")
+        )
+        and type(result.get("input_tokens")) is int
+        and 0 < result["input_tokens"] <= 65536
+        and type(send.get("output_limit")) is int
+        and type(result.get("output_tokens")) is int
+        and 0 < result["output_tokens"] <= send["output_limit"] <= 2048
+    )
+
+
+def verify(deadline=None, *, minimum_requests=1):
     if deadline is None:
         deadline = time.monotonic() + GUARD_SECONDS
     credential = private(D / "openrouter.key")
@@ -102,7 +141,12 @@ def verify(deadline=None):
         datetime.fromisoformat(k["expires_at"].replace("Z", "+00:00")).timestamp()
         > time.time() + 90
     )
-    check(all(type(k.get(field)) in (int, float) for field in ("limit", "usage", "byok_usage")))
+    check(
+        all(
+            type(k.get(field)) in (int, float)
+            for field in ("limit", "usage", "byok_usage")
+        )
+    )
     check(
         k.get("limit") == 0
         and k.get("include_byok_in_limit") is True
@@ -110,9 +154,14 @@ def verify(deadline=None):
     )
     check(k.get("usage") == k.get("byok_usage") == 0)
     q = k.get("free_model_daily_requests")
-    check(type(q) == dict and all(type(q.get(x)) == int for x in ("limit", "used", "remaining")))
-    check(q["limit"] == 50 and 0 <= q["used"] <= 50 and q["remaining"] == 50 - q["used"])
-    check(q["remaining"] > 0)
+    check(
+        type(q) == dict
+        and all(type(q.get(x)) == int for x in ("limit", "used", "remaining"))
+    )
+    check(
+        q["limit"] == 50 and 0 <= q["used"] <= 50 and q["remaining"] == 50 - q["used"]
+    )
+    check(1 <= minimum_requests <= q["remaining"])
     m = get("models/user", credential, deadline=deadline)
     check(len(m) == 1 and m[0]["id"] == MODEL)
     price(m[0]["pricing"])
@@ -121,10 +170,22 @@ def verify(deadline=None):
         len(e) == 1
         and e[0]["tag"] == "nvidia"
         and e[0]["model_id"] in (MODEL, CANON)
-        and e[0].get("status") == 0
+        and type(e[0].get("status")) is int
+        and (
+            e[0]["status"] == 0
+            or (
+                e[0]["status"] == -2
+                and all(
+                    type(e[0].get(k)) in (int, float) and 0 < e[0][k] <= 100
+                    for k in ("uptime_last_5m", "uptime_last_30m")
+                )
+                and recent_free_success()
+            )
+        )
     )
     check(
-        {"structured_outputs", "response_format", "max_tokens"} <= set(e[0]["supported_parameters"])
+        {"structured_outputs", "response_format", "max_tokens"}
+        <= set(e[0]["supported_parameters"])
     )
     price(e[0]["pricing"])
     check(e[0]["max_prompt_tokens"] >= 65536 and e[0]["max_completion_tokens"] >= 2048)
@@ -180,11 +241,29 @@ def prepare(d):
         and schema.get("additionalProperties") is False
         and schema["properties"]["verdict"].get("enum") == ["approve", "revise"]
     )
-    if not reviewer:
+    role_schema = (
+        fmt.get("type") == "json_schema"
+        and spec.get("name") == "role_artifact"
+        and spec.get("strict") is True
+        and schema.get("additionalProperties") is False
+        and schema.get("type") == "object"
+        and set(schema.get("properties", {})) == set(schema.get("required", []))
+        and set(schema.get("required", []))
+        in ({"steps"}, {"objective", "acceptance_criteria"}, {"components"})
+    )
+    if not (reviewer or role_schema):
         lim = min(768, lim)
     o = {
         k: d[k]
-        for k in ("messages", "temperature", "top_p", "response_format", "stop", "seed", "stream")
+        for k in (
+            "messages",
+            "temperature",
+            "top_p",
+            "response_format",
+            "stop",
+            "seed",
+            "stream",
+        )
         if k in d
     }
     o.update(
@@ -197,6 +276,8 @@ def prepare(d):
             "max_price": {"prompt": 0, "completion": 0, "request": 0, "image": 0},
         },
     )
+    if role_schema or reviewer:
+        o["reasoning"] = {"enabled": False}
     if o.get("stream"):
         o["stream_options"] = {"include_usage": True}
     b = json.dumps(o, ensure_ascii=False, allow_nan=False).encode()
@@ -209,28 +290,27 @@ def dispatch(d, deadline=None):
         deadline = time.monotonic() + GUARD_SECONDS
     b = prepare(d)
     if not (D / "enabled").is_file():
-        event("blocked_dry_run", schema="response_format" in d, stream=bool(d.get("stream")))
+        event(
+            "blocked_dry_run",
+            schema="response_format" in d,
+            stream=bool(d.get("stream")),
+        )
         return 403, {"error": {"message": "Guard closed"}}
     lock = D / "unresolved"
     check(not lock.exists())
     policy_gate()
     credential = verify(deadline)
     digest = hashlib.sha256(b).hexdigest()
-    history = D / "events.jsonl"
-    check(history.is_file() and not history.is_symlink())
     now = int(time.time())
-    with history.open(encoding="utf-8") as events:
-        log = map(json.loads, events)
-        recent = []
-        for e in log:
-            check(e.get("retry_until", 0) <= now)
-            if e["event"] == "dispatch" and e["time"] >= min(now - now % 86400, now - 60):
-                recent.append(e)
-        # Count dispatches even on failure. Keep the minute window across UTC midnight.
-        check(
-            sum(x["time"] >= now - now % 86400 for x in recent) < 50
-            and sum(x["time"] >= now - 60 for x in recent) < 20
-        )
+    recent = []
+    for e in history():
+        check(e.get("retry_until", 0) <= now)
+        if e["event"] == "dispatch" and e["time"] >= min(now - now % 86400, now - 60):
+            recent.append(e)
+    check(
+        sum(x["time"] >= now - now % 86400 for x in recent) < 50
+        and sum(x["time"] >= now - 60 for x in recent) < 20
+    )
     policy_gate()
     check((D / "enabled").is_file() and credential == private(D / "openrouter.key"))
     remaining(deadline)
@@ -243,7 +323,9 @@ def dispatch(d, deadline=None):
         schema="response_format" in d,
         stream=bool(d.get("stream")),
     )
-    status, raw = request("chat/completions", b, credential=credential, deadline=deadline)
+    status, raw = request(
+        "chat/completions", b, credential=credential, deadline=deadline
+    )
     if status != 200:
         event("upstream_refusal", status=status)
         # Explicit 429 with recorded cooldown only. No automatic replay.
