@@ -10,6 +10,7 @@ from ..execution.executor import _no_links
 from ..hermes_handoff import OfflineHermesHandoff, pin_handoff
 from ..qa import python_commands
 from ..taskflow.models import OwnerDecision
+from ..taskflow.service import digest
 from .codex_pilot import (
     CodexProposal,
     CodexSubscriptionChild,
@@ -132,8 +133,17 @@ def control(flow, rid, action, expected):
         session = LocalQaSession(
             executor, django=True, evidence_directory=fixture / "evidence"
         )
+        # Lifecycle commands share this key space. Bind new QA decisions to
+        # the exact proposal and retain replay of already recorded approvals.
+        key = "inventory-qa-" + pin.approval_reason.split()[-1][:48]
+        if run.owner_decision == "approved" and run.reason == pin.approval_reason:
+            if not flow.conn.execute(
+                "SELECT 1 FROM taskflow_commands WHERE run_id=? AND key_hash=?",
+                (rid, digest(key)),
+            ).fetchone():
+                key = f"inventory-{rid}"
         decision = OwnerDecision(
-            idempotency_key=f"inventory-{rid}",
+            idempotency_key=key,
             expected_version=item["version"],
             decision="approve",
             reason=pin.approval_reason,
