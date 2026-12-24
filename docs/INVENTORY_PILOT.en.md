@@ -10,6 +10,14 @@ Taskflow migration 4 claims each QA run once in SQLite before worktree creation 
 
 After a single complete HTTP 200 followed by an SDK failure, the bridge can preserve counters without response text. Reconciliation requires the fixed local OmniRoute Nemotron route, NVIDIA, zero USD, bounded usage, matching operation, context, policy and all three holds. At settlement or recovery the financial state becomes completed with a verified_zero_receipt event. Quota day is preserved. Task status remains separate and may need owner resolution. Timeouts, partial streams, historical unknowns without evidence, other models and nonzero amounts remain blocked. No request is replayed.
 
+## If starting QA returns HTTP 409
+
+Previously the QA approval command used `inventory-<run_id>`. A start or step command could already own that idempotency key in the same run. New approvals use `inventory-qa-` plus the first 48 hexadecimal digits of the pinned proposal digest. The server still verifies the entire approval reason, version and saved command. A matching approval recorded before the upgrade can still be used if QA has not been claimed.
+
+Select **Check stage and QA** before taking further action. If the original collision left the run awaiting approval with the same proposal and no QA claim, approve that proposal after updating. You do not need another model call. If QA has already run, inspect the saved result. A stale proposal, a changed command under a reused key or a duplicate attempt can still produce 409. Preserve interrupted claims and investigate the evidence before starting a new run.
+
+Run `python -m pytest -q tests/test_integrated_offline_pilot.py -k control_pilot` on POSIX to check both collisions, legacy approval replay and one-use execution.
+
 ## Isolated setup
 
 1. Provide an empty owner-only PILOT_ROOT (0700) and absolute paths for PILOT_PYTHON (direct executable with pytest and Django, no symlinks), PILOT_CODEX (trusted CLI), PILOT_LOGIN (dedicated ChatGPT subscription profile) and PILOT_SCRATCH (private scratch directory). Remove API key variables. Explicitly requesting Codex may consume subscription quota.

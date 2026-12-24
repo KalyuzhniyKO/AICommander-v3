@@ -18,7 +18,7 @@ from backend.app.storage.db import connect
 from backend.app.taskflow import hermes_api
 from backend.app.taskflow.live_acceptance import check_configuration, run_acceptance
 from backend.app.taskflow.models import HermesRunSnapshot, OwnerDecision
-from backend.app.taskflow.service import Taskflow
+from backend.app.taskflow.service import Taskflow, digest
 from test_hermes_taskflow import FixtureRPC, declared_free_sdk_policy, fixture_director
 from test_localrun import direct_python, git
 
@@ -149,8 +149,9 @@ def test_unverified_route_blocks_acceptance_without_dispatch_or_spend(tmp_path,
 
 
 @pytest.mark.skipif(os.name!="posix", reason="POSIX private pilot directory")
+@pytest.mark.parametrize("scenario", ["normal", "start_collision", "step_collision", "legacy_approval"])
 def test_control_pilot(client, tmp_path, monkeypatch, direct_python,
-                                           declared_free_sdk_policy):
+                       declared_free_sdk_policy, scenario):
     rpc = InventoryRPC()
     check_configuration(fixture_director(rpc), main.settings)
     assert rpc.calls == []
@@ -164,11 +165,16 @@ def test_control_pilot(client, tmp_path, monkeypatch, direct_python,
     assert response.status_code == 200
     run = HermesRunSnapshot.model_validate(response.json())
     path = f'/taskflow/v2/runs/{run.run_id}'
+    legacy_key = f'inventory-{run.run_id}'
+    collision = {'start_collision': 0, 'step_collision': 1}.get(scenario)
     for index, action in enumerate(('start', 'step', 'step', 'step')):
-        response = client.post(path + '/commands', json={
-            'idempotency_key': f'{action}-{index}', 'expected_version': run.version,
-            'action': action,
-        })
+        command = {
+            'idempotency_key': legacy_key if index == collision else f'{action}-{index}',
+            'expected_version': run.version, 'action': action,
+        }
+        response = client.post(path + '/commands', json=command)
+        if index == collision:
+            original, saved = command, response.json()
         assert response.status_code == 200
         run = HermesRunSnapshot.model_validate(response.json())
     assert run.status == 'awaiting_owner'
@@ -195,10 +201,35 @@ def test_control_pilot(client, tmp_path, monkeypatch, direct_python,
     proposal=invoke('propose',str(run.version))
     invoke('propose',str(run.version),409)
     invoke('qa','wrong',409)
+    if scenario == 'legacy_approval':
+        # Simulate an upgrade between recording the owner's decision and claiming QA.
+        decision = OwnerDecision(idempotency_key=legacy_key, expected_version=run.version,
+                                 decision='approve', reason=proposal['approval'])
+        response = client.post(path + '/owner-decision', json=decision.model_dump(mode='json'))
+        assert response.status_code == 200
+        assert response.json()['owner_decision'] == 'approved'
     result=invoke('qa',proposal['approval'])
     assert result['stage']=='review' and len(result['checks'])==3
     invoke('qa',proposal['approval'],409)
     assert invoke('status')['manifest']==result['manifest']
+    if collision is not None:
+        replay = client.post(path + '/commands', json=original)
+        assert replay.status_code == 200 and replay.json() == saved
+        conflict = client.post(path + '/commands', json={**original, 'reason': 'changed'})
+        assert conflict.status_code == 409
+        assert conflict.json()['detail']['code'] == 'idempotency_conflict'
+    with closing(connect(tmp_path / 'test.db')) as conn:
+        claims = conn.execute('SELECT manifest_sha256 FROM taskflow_handoffs WHERE run_id=?',
+                              (run.run_id,)).fetchall()
+        assert [row[0] for row in claims] == [result['manifest']]
+        assert conn.execute("SELECT count(*) FROM taskflow_events WHERE run_id=? AND action='owner_approve'",
+                            (run.run_id,)).fetchone()[0] == 1
+        if scenario == 'legacy_approval':
+            assert conn.execute('SELECT count(*) FROM taskflow_commands WHERE run_id=? AND key_hash=?',
+                                (run.run_id, digest(legacy_key))).fetchone()[0] == 1
+    assert len(rpc.calls) == 3
+    if scenario != 'normal':
+        return
     invoke('draft',result['manifest'],409)
     def verify(directory,statement):
         assert json.loads(statement)['approve']['manifest_sha256']==result['manifest']
