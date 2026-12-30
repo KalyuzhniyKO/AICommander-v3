@@ -5,10 +5,12 @@ async function reviseUntilReviewed(snapshot, job, send, progress) {
   const ready = () => !job.stopped && Date.now() < deadline;
   for (let pass = 1; pass <= 3 && ready(); pass++) {
     const review = snapshot.artifacts.at(-1);
-    check(snapshot.status === 'awaiting_owner' && snapshot.owner_decision === 'pending' &&
+    const rejected = snapshot.status === 'blocked' && snapshot.block_code === 'owner_rejected' &&
+      snapshot.owner_decision === 'rejected' && Boolean(snapshot.reason?.trim());
+    check((rejected || (snapshot.status === 'awaiting_owner' && snapshot.owner_decision === 'pending')) &&
       snapshot.task_id === job.taskId && review?.role === 'reviewer');
-    if (review.content.verdict === 'approve') break;
-    check(review.content.verdict === 'revise');
+    if (!rejected && review.content.verdict === 'approve') break;
+    check(rejected || review.content.verdict === 'revise');
     const base = '/taskflow/v2/runs/';
     const parent = snapshot.run_id;
     snapshot = await send(base + parent + '/revise', 'POST', {expected_version:snapshot.version}, 60000);

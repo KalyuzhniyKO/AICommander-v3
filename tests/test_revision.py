@@ -170,3 +170,56 @@ def test_revision_preflight(block, monkeypatch, tmp_path):
         with pytest.raises(rev.FlowError):
             rev.quota(agent, 1)
         verify.assert_not_called()
+
+
+def test_owner_refusal_preserves_reason_and_creates_fresh_cycle(repository, declared_free_sdk_policy, monkeypatch):
+    from backend.app import main
+    from backend.app.taskflow.models import OwnerDecision
+
+    class RPC(FixtureRPC):
+        def __call__(self, cfg, payload, cancel):
+            result = super().__call__(cfg, payload, cancel)
+            result['usage'] = dict(prompt_tokens=10, completion_tokens=5, cost=0)
+            return result
+
+    policy = Path(main.settings.spend_policy_file)
+    data = json.loads(policy.read_text())
+    data['routes'][0]['reported_cost_unit'] = 'usd'
+    policy.write_text(json.dumps(data))
+    monkeypatch.setattr(rev.profile, 'PUBLIC', 'synthetic/model')
+    monkeypatch.setattr(rev.RevisionDirector, 'check_sdk_layout', lambda self: None)
+    monkeypatch.setattr(rev.RevisionDirector, 'available', True)
+    monkeypatch.setattr(rev, 'quota', lambda *_: None)
+    rpc = RPC()
+    agent = fixture_director(rpc)
+    flow, parent = prepare(repository, agent)
+    for _ in range(3):
+        parent = step(flow, parent)
+    assert parent.artifacts[-1].content.verdict == 'approve'
+    def refusal(reason):
+        return OwnerDecision(idempotency_key='owner-reject', expected_version=parent.version, decision='reject', reason=reason)
+    with pytest.raises(rev.FlowError, match='причину'):
+        flow.apply(parent.run_id, refusal('   '))
+    assert flow.get(parent.run_id) == parent
+    reason = 'Не подходит расчёт: учесть второй склад'
+    rejected = flow.apply(parent.run_id, refusal(reason))
+    assert rejected.status == 'blocked' and rejected.owner_decision == 'rejected'
+    assert rejected.reason == reason and rejected.artifacts == parent.artifacts
+    assert rejected.timeline[-1].reason == reason
+    assert flow.apply(parent.run_id, refusal(reason)) == rejected
+    with pytest.raises(rev.FlowError, match='доработки'):
+        flow.apply(parent.run_id, Command(action='resume', expected_version=rejected.version, idempotency_key='resume-old'))
+    child = rev.create_revision(repository.conn, agent, rejected.run_id, rejected.version)
+    assert child.run_id != rejected.run_id and child.status == 'planned' and not child.artifacts
+    assert reason in child.timeline[0].reason
+    with pytest.raises(rev.FlowError):
+        rev.create_revision(repository.conn, agent, rejected.run_id, rejected.version)
+    flow = rev.Taskflow(repository.conn, rev.for_run(repository.conn, agent, child.run_id), mode='hermes')
+    child = flow.apply(child.run_id, Command(idempotency_key='begin', expected_version=1, action='start'))
+    for _ in range(3):
+        child = step(flow, child)
+        _verify_step_cost(repository, child)
+        assert json.loads(rpc.calls[-1]['context'])['owner_feedback'] == reason
+    assert child.status == 'awaiting_owner' and child.owner_decision == 'pending'
+    assert child.artifacts[-1].content.verdict == 'approve'
+    assert len(rpc.calls) == 6 and flow.get(rejected.run_id) == rejected

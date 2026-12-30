@@ -1,4 +1,5 @@
 let autoPlan = null;
+let ownerFeedbackContext = null;
 let mode = 'mock', operations = [], operationError = false, hermesCapabilities = null, hermesHistoryReady = false;
 const isHermes = () => mode === 'hermes';
 const flowRoot = () => isHermes() ? '/taskflow/v2' : '/taskflow';
@@ -55,20 +56,27 @@ function needsRevision(r) {
   return r?.status==='awaiting_owner' && r.owner_decision==='pending' &&
     r.artifacts?.at(-1)?.role==='reviewer' && r.artifacts.at(-1).content.verdict==='revise';
 }
+const ownerRevisionSupported = () => isHermes() && hermesCapabilities?.owner_revision_version === 1;
+function needsOwnerRevision(r) {
+  return ownerRevisionSupported() && r?.status === 'blocked' && r.block_code === 'owner_rejected' &&
+    r.owner_decision === 'rejected' && Boolean(r.reason?.trim()) && r.artifacts?.at(-1)?.role === 'reviewer';
+}
+const currentPlan = () => !isHermes() || Boolean(run && runs[0]?.run_id === run.run_id);
 function controls() {
   const locked = busy || Boolean(pending), state = run?.status;
   const manage = !isHermes() || modelPlanning(), owner = !isHermes() || ownerPlanning();
   const unresolved = isHermes() && unsettled();
   const automatic = isHermes() && manage && hermesCapabilities?.free_auto_planning_version === 1;
   el('autoPlan').hidden = !automatic;
-  const revise = automatic && needsRevision(run);
+  const ownerRevise = automatic && needsOwnerRevision(run);
+  const revise = automatic && (needsRevision(run) || ownerRevise);
   el('revisionOption').hidden = !automatic || !['planned','running'].includes(state);
   el('autoRevision').disabled = locked;
   el('revisionLabel').textContent = autoCopy('Исправлять по ревью (до 9 дополнительных бесплатных запросов)', 'Revise after review (up to 9 extra free calls)');
-  el('autoPlan').disabled = locked || unresolved || (!revise && (!['planned','running'].includes(state) || run.steps_done >= run.max_steps));
+  el('autoPlan').disabled = locked || unresolved || !currentPlan() || (!revise && (!['planned','running'].includes(state) || run.steps_done >= run.max_steps));
   el('stopAutoPlan').hidden = !autoPlan;
   el('stopAutoPlan').disabled = !autoPlan || autoPlan.stopped;
-  el('autoPlan').textContent = revise ? autoCopy('Исправить и перепроверить (до 9 бесплатных запросов)', 'Revise and review (up to 9 free calls)') : autoCopy('Автоплан (только бесплатно)', 'Auto-plan (free only)');
+  el('autoPlan').textContent = ownerRevise ? autoCopy('Доработать отклонённый план (бесплатно)', 'Revise rejected plan (free only)') : revise ? autoCopy('Исправить и перепроверить (до 9 бесплатных запросов)', 'Revise and review (up to 9 free calls)') : autoCopy('Автоплан (только бесплатно)', 'Auto-plan (free only)');
   el('stopAutoPlan').textContent = autoCopy('Остановить автоплан', 'Stop auto-plan');
   el('flowMode').disabled = locked;
   el('processActionsHeading').parentElement.classList.toggle('hermes-actions', isHermes() && !manage);
@@ -82,15 +90,29 @@ function controls() {
   for (const id of ['approveTask','rejectTask']) el(id).hidden = !owner;
   el('runSelect').disabled = locked;
   el('newRun').disabled = locked || !manage || !task || (unresolved && !['cancelled','done'].includes(state));
-  el('runTask').disabled = locked || !manage || unresolved || !['planned','blocked','failed'].includes(state) || (['blocked','failed'].includes(state) && run.steps_done >= run.max_steps && run.stages.some(s => s.status !== 'completed'));
+  el('runTask').disabled = locked || !manage || unresolved || (ownerRevisionSupported() && run?.block_code === 'owner_rejected') || !['planned','blocked','failed'].includes(state) || (['blocked','failed'].includes(state) && run.steps_done >= run.max_steps && run.stages.some(s => s.status !== 'completed'));
   el('runTask').textContent = state === 'planned' ? tr('Запустить процесс') : tr('Продолжить / Повторить');
   el('stepTask').disabled = locked || !manage || unresolved || state !== 'running';
   el('pauseTask').disabled = locked || !manage || unresolved || state !== 'running';
   el('stopTask').disabled = locked || !['planned','running','blocked','failed','awaiting_owner'].includes(state);
-  el('approveTask').disabled = locked || !owner || unresolved || state !== 'awaiting_owner';
-  el('rejectTask').disabled = locked || !owner || unresolved || state !== 'awaiting_owner';
+  el('approveTask').disabled = locked || !owner || unresolved || !currentPlan() || state !== 'awaiting_owner';
+  const missingFeedback = ownerRevisionSupported() && state === 'blocked' &&
+    run.block_code === 'owner_rejected' && run.owner_decision === 'rejected' && !run.reason?.trim();
+  const ownerFeedback = ownerRevisionSupported() && owner && currentPlan() && (state === 'awaiting_owner' || missingFeedback);
+  el('ownerRejectFields').hidden = !ownerFeedback;
+  el('ownerRejectReason').disabled = locked || unresolved;
+  el('ownerRejectReason').required = ownerFeedback;
+  el('rejectTask').disabled = locked || !owner || unresolved || !currentPlan() || (state !== 'awaiting_owner' && !missingFeedback) ||
+    (ownerFeedback && !el('ownerRejectReason').value.trim());
+  el('ownerRejectLabel').textContent = autoCopy('Причина отклонения (обязательно)', 'Reason for rejection (required)');
+  el('ownerRejectReason').placeholder = autoCopy('Что не подходит и что изменить?', 'What is wrong and what should change?');
+  if (missingFeedback) el('rejectTask').textContent = autoCopy('Добавить причину и доработать', 'Add reason and revise');
+  el('ownerRejectHint').textContent = autoCopy('Причина сохранится в истории. При доступном бесплатном маршруте начнётся новый цикл, без платных запросов.', 'The reason is saved in history. A new cycle starts if a free route is available; no paid requests.');
   el('retryRequest').hidden = !pending;
   el('retryRequest').disabled = busy || !pending;
+  el('retryRequest').textContent = pending?.response
+    ? autoCopy('Повторить синхронизацию', 'Retry sync')
+    : autoCopy('Повторить запрос', 'Retry request');
   document.querySelectorAll('#projectForm button[type="submit"], #taskForm button[type="submit"], [data-task]').forEach(button => button.disabled = locked);
 }
 
@@ -164,7 +186,7 @@ function renderMode() {
     : 'Hermes · сохранённые артефакты планирования. Код, тесты задач и deploy не выполнялись. Просмотр истории не вызывает модели.';
   el('actionHint').textContent = modelPlanning() ? (en ? 'Next step explicitly calls the configured model only within the approved budget. Approval accepts planning artifacts only. Unknown operations are never automatically restarted.' : 'Следующий шаг явно вызывает настроенную модель только в разрешённом бюджете. Согласование принимает только артефакты планирования. Неизвестные операции автоматически не повторяются.') : (en ? 'Cancellation is final. Plan approval does not verify code or tests. Unknown operations are never automatically restarted.' : 'Отмена окончательная. Согласование плана не подтверждает код или тесты. Неизвестные операции автоматически не повторяются.');
   el('approveTask').textContent = en ? 'Approve plan' : 'Согласовать план';
-  el('rejectTask').textContent = en ? 'Reject plan' : 'Отклонить план';
+  el('rejectTask').textContent = ownerRevisionSupported() ? (en ? 'Reject and revise' : 'Отклонить и доработать') : (en ? 'Reject plan' : 'Отклонить план');
   el('architectSettingLabel').textContent = en ? 'Include Architect in the new plan (one additional model step)' : 'Добавить архитектора к новому плану (дополнительный шаг модели)';
   el('directorHeading').textContent = en ? 'Hermes · saved activity' : 'Hermes · сохранённый ход работы';
   el('directorDisclaimer').textContent = en ? 'Only stored events and artifacts are shown. A planning review is not a code or test review.' : 'Показаны только сохранённые события и артефакты. Ревью плана не является проверкой кода или тестов.';
@@ -256,6 +278,11 @@ function renderProgress() {
 }
 
 function renderDetail() {
+  const feedbackContext = JSON.stringify([mode, task?.id ?? null, run?.run_id ?? null]);
+  if (feedbackContext !== ownerFeedbackContext) {
+    el('ownerRejectReason').value = '';
+    ownerFeedbackContext = feedbackContext;
+  }
   if (!autoPlan) {
     el('autoRevision').checked = false;
     el('autoPlanStatus').hidden = true;
@@ -267,10 +294,18 @@ function renderDetail() {
   renderMode();
   el('taskTitle').textContent = task?.title || tr('Выбери задачу');
   el('taskMeta').textContent = run ? (panelLocale.language === 'en' ? `Task #${task.id} · Run #${run.run_id} · ${runLabel()} · Version ${run.version} · Steps ${run.steps_done}/${run.max_steps}` : `Задача #${task.id} · Процесс #${run.run_id} · ${runLabel()} · Версия ${run.version} · Шаги ${run.steps_done}/${run.max_steps}`) : tr('Процесс не выбран');
+  if (run && !currentPlan()) el('taskMeta').textContent += autoCopy(' · Историческая версия', ' · Historical version');
   el('description').textContent = task?.description || '';
   el('runSelect').innerHTML = runs.map(r => `<option value="${r.run_id}">#${r.run_id} · ${esc(runLabel(r))}</option>`).join('');
   if (run) el('runSelect').value = run.run_id;
-  el('flowReason').textContent = run?.reason || '';
+  const creationReason = run?.timeline?.find(event => event.action === 'create')?.reason || '';
+  const rejectionPrefix = 'Предыдущий вариант отклонён: ';
+  const revisionFeedback = isHermes() && creationReason.startsWith(rejectionPrefix)
+    ? creationReason.slice(rejectionPrefix.length) : '';
+  const currentReason = run?.reason || (revisionFeedback ? '' : creationReason);
+  el('flowReason').textContent = [currentReason,
+    revisionFeedback ? autoCopy('Замечание владельца: ', 'Owner feedback: ') + revisionFeedback : ''
+  ].filter(Boolean).join(' · ');
   el('roleBoard').innerHTML = (run?.stages || []).map(s => `<article class="role"><strong>${esc(stageRoleName(s.role))}</strong><p>${esc(stageCompletionName(s))}</p></article>`).join('');
   el('artifacts').innerHTML = (run?.artifacts || []).map(a => `<details><summary>${esc(label(a.role))} · ${esc(a.type)} · #${a.artifact_id} · ${isHermes() ? 'Hermes · '+esc(panelLocale.language === 'en' ? 'planning only' : 'только планирование') : 'mock'}</summary><p>${esc(tr('Входы:'))} ${esc(a.input_artifact_ids.join(', ') || tr('нет'))} · ${esc(a.created_at)}</p>${isHermes() && a.provenance ? `<p class="provenance">${esc(a.provenance.origin)} · ${esc(a.provenance.model_id)}<br>SDK: ${esc(a.provenance.sdk_commit)}<br>Operation: ${esc(a.provenance.operation_id)}<br>Input SHA-256: ${esc(a.provenance.input_sha256)}</p>` : ''}<pre>${esc(JSON.stringify(a.content,null,2))}</pre></details>`).join('') || `<p>${esc(tr('Артефактов пока нет.'))}</p>`;
   el('decisions').innerHTML = (run?.timeline || []).map(e => `<p>v${e.version} · ${esc(label(e.action) || e.action)} → ${esc(label(e.to_status))} · ${esc(e.created_at)}<br>${esc(e.reason)}</p>`).join('') || `<p>${esc(tr('Событий пока нет.'))}</p>`;
@@ -314,39 +349,66 @@ function renderProjects(selected) {
 }
 async function sendPending() {
   const request = pending;
-  let response;
-  // A manual Hermes step can take the same 90 s as its automatic counterpart.
-  const modelStep = request.path.startsWith('/taskflow/v2/runs/') &&
-    request.path.endsWith('/commands') && request.body.action === 'step';
-  try { response = await api(request.path,'POST',request.body, modelStep ? 120000 : 15000); }
-  catch (error) {
-    if (error.httpStatus && error.httpStatus < 500) {
-      pending = null;
-      // Конфликт версии требует нового снимка и нового решения пользователя.
-      if (error.httpStatus === 409) await selectTask(request.taskId, request.runId);
-    } else {
-      throw new Error(tr('Результат запроса неизвестен. Повторите тот же запрос кнопкой «Повторить запрос».'));
+  const ownerDecision = isHermes() && request.path.endsWith('/owner-decision');
+  // Keep a confirmed response in memory until its read-only synchronization
+  // succeeds. A retry after a lost GET must never send another mutation.
+  if (!request.response) {
+    // A manual Hermes step can take the same 90 s as its automatic counterpart.
+    const modelStep = request.path.startsWith('/taskflow/v2/runs/') &&
+      request.path.endsWith('/commands') && request.body.action === 'step';
+    try { request.response = await api(request.path,'POST',request.body, modelStep ? 120000 : 15000); }
+    catch (error) {
+      if (error.httpStatus && error.httpStatus < 500) {
+        pending = null;
+        // Конфликт версии требует нового снимка и нового решения пользователя.
+        if (error.httpStatus === 409) await selectTask(request.taskId, ownerDecision ? undefined : request.runId);
+      } else {
+        throw new Error(tr('Результат запроса неизвестен. Повторите тот же запрос кнопкой «Повторить запрос».'));
+      }
+      throw error;
     }
-    throw error;
+  }
+  const response = request.response;
+  try {
+    tasks = await api('/tasks');
+    // Replay может вернуть старую версию: всегда перечитываем актуальный снимок.
+    // Another tab may already have created a newer plan. Owner decisions always
+    // return to the latest plan, while the original response remains proof of
+    // the committed action and is never used to start a different plan.
+    await selectTask(request.taskId, ownerDecision ? undefined : response.run_id);
+    if (request.reviseAfterReject && (!hermesCapabilities || operationError)) {
+      throw new Error('revision synchronization incomplete');
+    }
+    el('projectSelect').value = task.project_id;
+    renderTasks();
+  } catch (_) {
+    throw new Error(autoCopy(
+      'Запрос сохранён на сервере. Состояние не обновилось. Повторите синхронизацию без повторной отправки.',
+      'Request saved on the server. State refresh failed. Retry sync without resending.'));
   }
   pending = null;
-  tasks = await api('/tasks');
-  // Replay может вернуть старую версию: всегда перечитываем актуальный снимок.
-  await selectTask(request.taskId, response.run_id);
-  el('projectSelect').value = task.project_id;
-  renderTasks();
+  // The same explicitly requested rejection is replayable with its original key.
+  // Only continue from the exact committed, newest snapshot; never revive a
+  // superseded plan or start another revision if someone already created one.
+  if (request.reviseAfterReject && run?.run_id === request.runId &&
+      run.version === response.version && runs[0]?.run_id === run.run_id &&
+      needsOwnerRevision(run) && modelPlanning() &&
+      hermesCapabilities?.free_auto_planning_version === 1 && !unsettled()) {
+    try { await runAutoPlan(); }
+    catch (error) { throw new Error(autoCopy('Отказ сохранён. Доработка остановлена: ', 'Rejection saved. Revision stopped: ') + error.message); }
+  }
 }
-function mutate(path, body) {
+function mutate(path, body, reviseAfterReject = false) {
   if (pending) throw new Error(tr('Завершите предыдущий запрос.'));
   if (isHermes()) {
     const commands = path === `${flowRoot()}/runs/${run?.run_id}/commands`;
     const cancel = commands && body.action === 'cancel';
     const create = path === `${flowRoot()}/tasks/${task?.id}/runs` && modelPlanning() && (!unsettled() || ['cancelled','done'].includes(run?.status));
     const step = commands && ['start','resume','step','block'].includes(body.action) && modelPlanning() && !unsettled();
-    const decision = path === `${flowRoot()}/runs/${run?.run_id}/owner-decision` && ['approve','reject'].includes(body.decision) && ownerPlanning() && !unsettled();
+    const decision = path === `${flowRoot()}/runs/${run?.run_id}/owner-decision` && ['approve','reject'].includes(body.decision) && ownerPlanning() && currentPlan() && !unsettled();
     if (!(cancel || create || step || decision)) throw new Error(tr('Управление Hermes не подтверждено.'));
   }
-  pending = {path, body:{...body,idempotency_key:crypto.randomUUID()},taskId:task.id,runId:run?.run_id};
+  pending = {path, body:{...body,idempotency_key:crypto.randomUUID()},taskId:task.id,runId:run?.run_id,reviseAfterReject};
   return sendPending();
 }
 el('projectForm').onsubmit = event => { event.preventDefault(); action(async () => {
@@ -382,10 +444,10 @@ el('stopAutoPlan').onclick = () => {
   autoNotice(autoCopy('Следующий шаг не будет отправлен. Уже отправленный шаг может завершиться.',
                        'No new step will be sent. An in-flight step can still finish.'));
 };
-el('autoPlan').onclick = () => action(async () => {
+async function runAutoPlan() {
   if (!isHermes() || !modelPlanning() || hermesCapabilities?.free_auto_planning_version !== 1 ||
-      !run || unsettled() || (!needsRevision(run) && !['planned','running'].includes(run.status))) return;
-  const fix = needsRevision(run) || el('autoRevision').checked;
+      !run || !currentPlan() || unsettled() || (!needsRevision(run) && !needsOwnerRevision(run) && !['planned','running'].includes(run.status))) return;
+  const fix = needsRevision(run) || needsOwnerRevision(run) || el('autoRevision').checked;
   el('autoRevision').checked = false;
   const job = {stopped:false, taskId:task.id, runId:run.run_id};
   autoPlan = job;
@@ -419,7 +481,7 @@ el('autoPlan').onclick = () => action(async () => {
       autoNotice(autoCopy(`Шагов: ${snapshot.steps_done}/${snapshot.max_steps}.`,
                           `Steps: ${snapshot.steps_done}/${snapshot.max_steps}.`));
     }
-    if (fix && needsRevision(snapshot) && !job.stopped) {
+    if (fix && (needsRevision(snapshot) || needsOwnerRevision(snapshot)) && !job.stopped) {
       snapshot = await reviseUntilReviewed(snapshot,job,api,(n,r) =>
         autoNotice(autoCopy(`Исправление ${n}/3. Процесс №${r.run_id}, шагов ${r.steps_done}/3`,
                             `Revision ${n}/3. Run #${r.run_id}, steps ${r.steps_done}/3`)));
@@ -439,13 +501,20 @@ el('autoPlan').onclick = () => action(async () => {
     finally { autoPlan = null; }
     controls();
   }
-});
+}
+el('autoPlan').onclick = () => action(runAutoPlan);
+el('ownerRejectReason').oninput = controls;
 el('runTask').onclick = () => action(() => command(run.status === 'planned' ? 'start' : 'resume'), true);
 el('stepTask').onclick = () => action(() => command('step'), true);
 el('pauseTask').onclick = () => action(() => command('block'), true);
 el('stopTask').onclick = () => action(() => command('cancel'), true);
 for (const [id, decision] of [['approveTask','approve'],['rejectTask','reject']]) {
-  el(id).onclick = () => action(() => mutate(`${flowRoot()}/runs/${run.run_id}/owner-decision`,{decision,expected_version:run.version,reason:el('commentText').value}), true);
+  el(id).onclick = () => action(async () => {
+    const revision = decision === 'reject' && ownerRevisionSupported();
+    const reason = revision ? el('ownerRejectReason').value.trim() : el('commentText').value;
+    if (revision && !reason) return;
+    await mutate(`${flowRoot()}/runs/${run.run_id}/owner-decision`, {decision, expected_version:run.version, reason}, revision);
+  }, true);
 }
 el('retryRequest').onclick = () => action(sendPending, true);
 el('refreshTasks').onclick = () => action(refreshTasks);
