@@ -261,3 +261,412 @@ def test_manual_step_outlives_regular_panel_timeout(owner_page):
     expect(page.locator('#artifacts > details')).to_have_count(1,timeout=25000)
     expect(page.locator('#retryRequest')).to_be_hidden()
     assert calls==['analyst']
+
+
+def test_owner_rejection_reason_starts_new_free_cycle(owner_page, monkeypatch):
+    from backend.app.taskflow import revisions
+    page, expect, calls = owner_page
+    monkeypatch.setattr(revisions.profile, 'PUBLIC', 'fixture/planner')
+    monkeypatch.setattr(revisions, 'quota', lambda *_: None)
+    page.locator('#newRun').click()
+    expect(page.locator('#autoPlan')).to_be_enabled()
+    page.locator('#autoPlan').click()
+    expect(page.locator('#approveTask')).to_be_enabled(timeout=20000)
+    original = page.locator('#runSelect').input_value()
+    expect(page.locator('#ownerRejectReason')).to_be_visible()
+    expect(page.locator('#rejectTask')).to_be_disabled()
+    reason = 'Нужны другие критерии для второго склада'
+    page.locator('#ownerRejectReason').fill(reason)
+    expect(page.locator('#rejectTask')).to_be_enabled()
+    page.locator('#languageSelect').select_option('en')
+    expect(page.locator('#ownerRejectReason')).to_have_value(reason)
+    expect(page.locator('#rejectTask')).to_have_text('Reject and revise')
+    page.locator('#rejectTask').click()
+    expect(page.locator('#runSelect option')).to_have_count(2, timeout=20000)
+    expect(page.locator('#approveTask')).to_be_enabled(timeout=20000)
+    child = page.locator('#runSelect').input_value()
+    assert child != original and calls == ['analyst','developer','reviewer']*2
+    parent = page.request.get('/taskflow/v2/runs/'+original).json()
+    assert parent['owner_decision'] == 'rejected' and parent['reason'] == reason
+    expect(page.locator('#ownerRejectReason')).to_have_value('')
+    page.locator('#runSelect').select_option(original)
+    expect(page.locator('#runTask')).to_be_disabled()
+    expect(page.locator('#flowReason')).to_have_text(reason)
+    page.set_viewport_size({'width':390,'height':844})
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+
+
+def test_lost_owner_reject_response_resumes_free_cycle(owner_page, monkeypatch):
+    from backend.app.taskflow import revisions
+    page, expect, calls = owner_page
+    monkeypatch.setattr(revisions.profile, 'PUBLIC', 'fixture/planner')
+    monkeypatch.setattr(revisions, 'quota', lambda *_: None)
+    page.locator('#newRun').click()
+    expect(page.locator('#autoPlan')).to_be_enabled()
+    page.locator('#autoPlan').click()
+    expect(page.locator('#approveTask')).to_be_enabled(timeout=20000)
+    original = page.locator('#runSelect').input_value()
+    bodies = []
+    def lose(route):
+        bodies.append(route.request.post_data_json)
+        if len(bodies) == 1:
+            assert route.fetch().ok
+            route.abort()
+        else:
+            route.continue_()
+    page.route('**/taskflow/v2/runs/*/owner-decision', lose)
+    page.locator('#ownerRejectReason').fill('Исправить критерии склада')
+    page.locator('#rejectTask').click()
+    expect(page.locator('#retryRequest')).to_be_visible()
+    assert calls == ['analyst','developer','reviewer']
+    page.locator('#retryRequest').click()
+    expect(page.locator('#runSelect option')).to_have_count(2, timeout=10000)
+    expect(page.locator('#approveTask')).to_be_enabled(timeout=20000)
+    assert len(bodies)==2 and bodies[0]==bodies[1]
+    assert calls==['analyst','developer','reviewer']*2
+    assert page.locator('#runSelect').input_value()!=original
+
+
+def test_revision_feedback_visible_after_pause_and_resume(owner_page, monkeypatch):
+    from backend.app.taskflow import revisions
+    page, expect, calls = owner_page
+    monkeypatch.setattr(revisions.profile,'PUBLIC','fixture/planner')
+    monkeypatch.setattr(revisions,'quota',lambda *_:None)
+    page.locator('#newRun').click()
+    expect(page.locator('#autoPlan')).to_be_enabled()
+    page.locator('#autoPlan').click()
+    expect(page.locator('#approveTask')).to_be_enabled()
+    root='/taskflow/v2/runs/'
+    parent=root+page.locator('#runSelect').input_value()
+    version=page.request.get(parent).json()['version']
+    headers={'X-AICommander-Request':'1'}
+    reason='Исправить критерии склада'
+    assert page.request.post(parent+'/owner-decision',headers=headers,data={
+        'decision':'reject','expected_version':version,'reason':reason,'idempotency_key':'reject-fixture'}).ok
+    version=page.request.get(parent).json()['version']
+    response=page.request.post(parent+'/revise',headers=headers,data={'expected_version':version})
+    assert response.ok,response.text()
+    child=response.json()
+    page.locator('#refreshTasks').click()
+    expect(page.locator('#runSelect option')).to_have_count(2)
+    page.locator('#runSelect').select_option(str(child['run_id']))
+    expect(page.locator('#runTask')).to_be_enabled()
+    page.locator('#runTask').click()
+    expect(page.locator('#pauseTask')).to_be_enabled()
+    page.locator('#commentText').fill('Пауза для проверки')
+    page.locator('#pauseTask').click()
+    expect(page.locator('#flowReason')).to_contain_text('Пауза для проверки')
+    expect(page.locator('#flowReason')).to_contain_text(reason)
+    page.locator('#runTask').click()
+    expect(page.locator('#pauseTask')).to_be_enabled()
+    expect(page.locator('#flowReason')).to_contain_text(reason)
+    assert calls==['analyst','developer','reviewer']
+
+
+def test_replayed_reject_does_not_start_second_revision(owner_page, monkeypatch):
+    from backend.app.taskflow import revisions
+    page, expect, calls = owner_page
+    monkeypatch.setattr(revisions.profile, 'PUBLIC', 'fixture/planner')
+    monkeypatch.setattr(revisions, 'quota', lambda *_: None)
+    page.locator('#newRun').click()
+    expect(page.locator('#autoPlan')).to_be_enabled()
+    page.locator('#autoPlan').click()
+    expect(page.locator('#approveTask')).to_be_enabled(timeout=20000)
+    rid = page.locator('#runSelect').input_value()
+    root = '/taskflow/v2/runs/' + rid
+    bodies = []
+    def lose(route):
+        bodies.append(route.request.post_data_json)
+        if len(bodies) == 1:
+            assert route.fetch().ok
+            route.abort()
+        else:
+            route.continue_()
+    page.route('**/taskflow/v2/runs/*/owner-decision', lose)
+    page.locator('#ownerRejectReason').fill('Другие критерии')
+    page.locator('#rejectTask').click()
+    expect(page.locator('#retryRequest')).to_be_visible()
+    # Another client creates the child while the original browser waits for retry.
+    version = page.request.get(root).json()['version']
+    child = page.request.post(root+'/revise',headers={'X-AICommander-Request':'1'},data={'expected_version':version})
+    assert child.ok,child.text()
+    page.locator('#retryRequest').click()
+    expect(page.locator('#retryRequest')).to_be_hidden()
+    expect(page.locator('#runSelect option')).to_have_count(2)
+    expect(page.locator('#status')).to_have_text('Все изменения сохранены')
+    assert len(bodies)==2 and bodies[0]==bodies[1]
+    assert calls==['analyst','developer','reviewer']
+    assert page.request.get('/taskflow/v2/runs/'+str(child.json()['run_id'])).json()['status']=='planned'
+
+
+def prepare_owner_reject(owner_page, monkeypatch):
+    from backend.app.taskflow import revisions
+    page, expect, calls = owner_page
+    monkeypatch.setattr(revisions.profile, 'PUBLIC', 'fixture/planner')
+    monkeypatch.setattr(revisions, 'quota', lambda *_: None)
+    page.locator('#newRun').click()
+    expect(page.locator('#autoPlan')).to_be_enabled()
+    page.locator('#autoPlan').click()
+    expect(page.locator('#approveTask')).to_be_enabled(timeout=20000)
+    return page, expect, calls, page.locator('#runSelect').input_value()
+
+
+@pytest.mark.parametrize('fail_path', ['/tasks', '/tasks/1', '/taskflow/v2/tasks/1/runs',
+                                      '/taskflow/v2/capabilities', '/taskflow/v2/runs/*/operations'])
+def test_confirmed_reject_then_failed_sync_retries_only_read(owner_page, monkeypatch, fail_path):
+    page, expect, calls, parent = prepare_owner_reject(owner_page, monkeypatch)
+    count = {'post':0, 'failed_get':0}
+    def record(route):
+        count['post']+=1
+        route.continue_()
+    def lose_get(route):
+        if count['post'] and route.request.method=='GET' and not count['failed_get']:
+            count['failed_get']+=1
+            route.abort()
+        else:
+            route.continue_()
+    page.route('**/taskflow/v2/runs/*/owner-decision',record)
+    page.route('**'+fail_path,lose_get)
+    page.locator('#ownerRejectReason').fill('Критерии после синхронизации')
+    page.locator('#rejectTask').click()
+    expect(page.locator('#retryRequest')).to_be_visible(timeout=5000)
+    expect(page.locator('#status')).to_contain_text('сохранён')
+    expect(page.locator('#retryRequest')).to_have_text('Повторить синхронизацию')
+    assert count=={'post':1,'failed_get':1}
+    assert calls==['analyst','developer','reviewer']
+    page.locator('#retryRequest').click()
+    expect(page.locator('#runSelect option')).to_have_count(2,timeout=20000)
+    expect(page.locator('#approveTask')).to_be_enabled(timeout=20000)
+    assert count=={'post':1,'failed_get':1}
+    assert calls==['analyst','developer','reviewer']*2
+    assert page.locator('#runSelect').input_value()!=parent
+
+
+def test_confirmed_reject_then_reload_shows_stored_feedback_without_autorun(owner_page, monkeypatch):
+    page, expect, calls, parent = prepare_owner_reject(owner_page, monkeypatch)
+    reason='Причина после перезагрузки'
+    posts=[]
+    def record(route):
+        posts.append(route.request.post_data_json)
+        route.continue_()
+    def fail_get(route):
+        if posts and route.request.method=='GET':route.abort()
+        else:route.continue_()
+    page.route('**/taskflow/v2/runs/*/owner-decision',record)
+    page.route('**/tasks',fail_get)
+    page.locator('#ownerRejectReason').fill(reason)
+    page.locator('#rejectTask').click()
+    expect(page.locator('#status')).to_have_class('status error', timeout=5000)
+    page.unroute('**/tasks')
+    page.reload()
+    expect(page.locator('#status')).to_have_text('Подключено')
+    page.locator('#flowMode').select_option('hermes')
+    page.locator('[data-task]').click()
+    expect(page.locator('#taskMeta')).to_contain_text('Заблокирован')
+    expect(page.locator('#flowReason')).to_have_text(reason)
+    expect(page.locator('#autoPlan')).to_be_enabled()
+    assert len(posts)==1 and calls==['analyst','developer','reviewer']
+    page.locator('#autoPlan').click()
+    expect(page.locator('#approveTask')).to_be_enabled(timeout=20000)
+    assert len(posts)==1 and calls==['analyst','developer','reviewer']*2
+
+
+def test_simultaneous_revision_creation_and_start_is_single_cycle(owner_page, monkeypatch):
+    from backend.app.taskflow import revisions
+    from threading import Barrier
+    page, expect, calls, parent = prepare_owner_reject(owner_page, monkeypatch)
+    root='/taskflow/v2/runs/'+parent
+    version=page.request.get(root).json()['version']
+    headers={'X-AICommander-Request':'1'}
+    assert page.request.post(root+'/owner-decision',headers=headers,data={
+        'decision':'reject','reason':'Не подходит','expected_version':version,'idempotency_key':'race-reject'}).ok
+    version=page.request.get(root).json()['version']
+    gate=Barrier(2,timeout=5)
+    monkeypatch.setattr(revisions,'quota',lambda *_:gate.wait())
+    results=page.evaluate("""async ({root,version}) => Promise.all([0,1].map(async () => {
+      const r=await fetch(root+'/revise',{method:'POST',headers:{'Content-Type':'application/json','X-AICommander-Request':'1'},body:JSON.stringify({expected_version:version})});
+      return [r.status,await r.json()]
+    }))""",{'root':root,'version':version})
+    successful=[body for status,body in results if status==200]
+    assert successful,results
+    assert len({body['run_id'] for body in successful})==1,results
+    child=successful[0]
+    runs=page.request.get('/taskflow/v2/tasks/1/runs').json()
+    assert len(runs)==2 and runs[0]['run_id']==child['run_id']
+    monkeypatch.setattr(revisions,'quota',lambda *_:None)
+    start=page.evaluate("""async child => Promise.all([0,1].map(async n => {
+        const r=await fetch('/taskflow/v2/runs/'+child.run_id+'/auto-command',{method:'POST',headers:{'Content-Type':'application/json','X-AICommander-Request':'1'},body:JSON.stringify({action:'start',expected_version:child.version,idempotency_key:'race-start-'+n})});
+        return [r.status,await r.json()]
+    }))""",child)
+    assert sum(status==200 for status,_ in start)==1,start
+    current=page.request.get('/taskflow/v2/runs/'+str(child['run_id'])).json()
+    assert current['version']==child['version']+1 and current['status']=='running' and current['steps_done']==0
+    assert calls==['analyst','developer','reviewer']
+    step=page.evaluate("""async child => Promise.all([0,1].map(async n => {
+        const r=await fetch('/taskflow/v2/runs/'+child.run_id+'/auto-command',{method:'POST',headers:{'Content-Type':'application/json','X-AICommander-Request':'1'},body:JSON.stringify({action:'step',expected_version:child.version,idempotency_key:'race-step-'+n})});
+        return [r.status,await r.json()]
+    }))""",current)
+    assert sum(status==200 for status,_ in step)==1,step
+    current=page.request.get('/taskflow/v2/runs/'+str(child['run_id'])).json()
+    assert current['steps_done']==1 and calls==['analyst','developer','reviewer','analyst']
+
+
+def test_confirmed_reject_sync_retry_does_not_restart_external_child(owner_page, monkeypatch):
+    page, expect, calls, parent=prepare_owner_reject(owner_page, monkeypatch)
+    posts=[]
+    def record(route):
+        posts.append(route.request.post_data_json)
+        route.continue_()
+    def fail_get(route):
+        if posts and route.request.method=='GET':route.abort()
+        else:route.continue_()
+    page.route('**/taskflow/v2/runs/*/owner-decision',record)
+    page.route('**/tasks',fail_get)
+    page.locator('#ownerRejectReason').fill('Гонка при синхронизации')
+    page.locator('#rejectTask').click()
+    expect(page.locator('#retryRequest')).to_have_text('Повторить синхронизацию')
+    root='/taskflow/v2/runs/'+parent
+    version=page.request.get(root).json()['version']
+    child=page.request.post(root+'/revise',headers={'X-AICommander-Request':'1'},data={'expected_version':version})
+    assert child.ok,child.text()
+    page.unroute('**/tasks')
+    page.locator('#retryRequest').click()
+    expect(page.locator('#retryRequest')).to_be_hidden()
+    expect(page.locator('#runSelect option')).to_have_count(2)
+    assert len(posts)==1 and calls==['analyst','developer','reviewer']
+    assert page.request.get('/taskflow/v2/runs/'+str(child.json()['run_id'])).json()['status']=='planned'
+    expect(page.locator('#runSelect')).to_have_value(str(child.json()['run_id']))
+    expect(page.locator('#taskMeta')).to_contain_text('Запланирован')
+
+
+def test_confirmed_manual_step_sync_retry_does_not_send_another_step(owner_page):
+    page, expect, calls=owner_page
+    create_start(page,expect)
+    posts=[]
+    def record(route):
+        if route.request.post_data_json.get('action')=='step':
+            posts.append(route.request.post_data_json)
+        route.continue_()
+    def fail_get(route):
+        if posts and route.request.method=='GET':route.abort()
+        else:route.continue_()
+    page.route('**/taskflow/v2/runs/*/commands',record)
+    page.route('**/tasks',fail_get)
+    page.locator('#stepTask').click()
+    expect(page.locator('#retryRequest')).to_have_text('Повторить синхронизацию')
+    assert calls==['analyst'] and len(posts)==1
+    page.unroute('**/tasks')
+    page.locator('#retryRequest').click()
+    expect(page.locator('#artifacts > details')).to_have_count(1)
+    expect(page.locator('#retryRequest')).to_be_hidden()
+    assert calls==['analyst'] and len(posts)==1
+
+
+@pytest.mark.parametrize('decision',['approve','reject'])
+def test_superseded_reviewer_plan_rejects_owner_mutation_at_api(owner_page, monkeypatch, decision):
+    from backend.app.taskflow import revisions
+    page,expect,calls=owner_page
+    calls.revision_count=1
+    monkeypatch.setattr(revisions.profile,'PUBLIC','fixture/planner')
+    monkeypatch.setattr(revisions,'quota',lambda *_:None)
+    page.locator('#newRun').click()
+    expect(page.locator('#autoPlan')).to_be_enabled()
+    page.locator('#autoPlan').click()
+    expect(page.locator('#approveTask')).to_be_enabled()
+    rid=page.locator('#runSelect').input_value()
+    root='/taskflow/v2/runs/'+rid
+    parent=page.request.get(root).json()
+    assert parent['artifacts'][-1]['content']['verdict']=='revise'
+    headers={'X-AICommander-Request':'1'}
+    child=page.request.post(root+'/revise',headers=headers,data={'expected_version':parent['version']})
+    assert child.ok,child.text()
+    result=page.request.post(root+'/owner-decision',headers=headers,data={
+       'decision':decision,'expected_version':parent['version'],'idempotency_key':'stale-owner-'+decision,
+       'reason':'Исторический план'})
+    assert result.status==409,result.text()
+    assert result.json()['detail']['code']=='superseded_plan'
+    assert page.request.get(root).json()==parent
+    assert page.request.get('/taskflow/v2/runs/'+str(child.json()['run_id'])).json()==child.json()
+    assert calls==['analyst','developer','reviewer']
+
+
+def test_history_is_visible_but_superseded_owner_controls_disabled(owner_page, monkeypatch):
+    from backend.app.taskflow import revisions
+    page,expect,calls=owner_page
+    calls.revision_count=1
+    monkeypatch.setattr(revisions.profile,'PUBLIC','fixture/planner')
+    monkeypatch.setattr(revisions,'quota',lambda *_:None)
+    page.locator('#newRun').click()
+    expect(page.locator('#autoPlan')).to_be_enabled()
+    page.locator('#autoPlan').click()
+    expect(page.locator('#approveTask')).to_be_enabled()
+    rid=page.locator('#runSelect').input_value()
+    root='/taskflow/v2/runs/'+rid
+    parent=page.request.get(root).json()
+    child=page.request.post(root+'/revise',headers={'X-AICommander-Request':'1'},data={'expected_version':parent['version']})
+    assert child.ok,child.text()
+    page.locator('#refreshTasks').click()
+    expect(page.locator('#runSelect option')).to_have_count(2)
+    page.locator('#runSelect').select_option(rid)
+    expect(page.locator('#runSelect')).to_be_enabled()
+    expect(page.locator('#artifacts > details')).to_have_count(3)
+    expect(page.locator('#approveTask')).to_be_disabled()
+    expect(page.locator('#rejectTask')).to_be_disabled()
+    expect(page.locator('#autoPlan')).to_be_disabled()
+    assert page.request.get(root).json()==parent
+    page.locator('#runSelect').select_option(str(child.json()['run_id']))
+    expect(page.locator('#autoPlan')).to_be_enabled()
+    assert calls==['analyst','developer','reviewer']
+
+
+def test_approved_owner_decision_replays_without_mutating_history(owner_page, monkeypatch):
+    page,expect,calls,rid=prepare_owner_reject(owner_page,monkeypatch)
+    root='/taskflow/v2/runs/'+rid
+    parent=page.request.get(root).json()
+    headers={'X-AICommander-Request':'1'}
+    body={'decision':'approve','reason':'Версия принята','expected_version':parent['version'],'idempotency_key':'approved-original'}
+    accepted=page.request.post(root+'/owner-decision',headers=headers,data=body)
+    assert accepted.ok
+    assert accepted.json()['owner_decision']=='approved'
+    next_run=page.request.post('/taskflow/v2/tasks/1/runs',headers=headers,data={
+        'idempotency_key':'another-run','max_steps':3})
+    assert next_run.ok,next_run.text()
+    replay=page.request.post(root+'/owner-decision',headers=headers,data=body)
+    assert replay.ok and replay.json()==accepted.json()
+    assert page.request.get(root).json()==accepted.json()
+    assert page.request.get('/taskflow/v2/runs/'+str(next_run.json()['run_id'])).json()==next_run.json()
+    assert calls==['analyst','developer','reviewer']
+
+
+def test_stale_tab_owner_approve_conflict_returns_to_latest(owner_page,monkeypatch):
+    from backend.app.taskflow import revisions
+    page,expect,calls=owner_page
+    calls.revision_count=1
+    monkeypatch.setattr(revisions.profile,'PUBLIC','fixture/planner')
+    monkeypatch.setattr(revisions,'quota',lambda *_:None)
+    page.locator('#newRun').click()
+    expect(page.locator('#autoPlan')).to_be_enabled()
+    page.locator('#autoPlan').click()
+    expect(page.locator('#approveTask')).to_be_enabled()
+    rid=page.locator('#runSelect').input_value()
+    root='/taskflow/v2/runs/'+rid
+    parent=page.request.get(root).json()
+    child=page.request.post(root+'/revise',headers={'X-AICommander-Request':'1'},data={'expected_version':parent['version']})
+    assert child.ok,child.text()
+    # Still stale on screen: another client created the child, not this tab.
+    expect(page.locator('#approveTask')).to_be_enabled()
+    page.locator('#approveTask').click()
+    expect(page.locator('#status')).to_contain_text('Есть более новая версия')
+    expect(page.locator('#runSelect')).to_have_value(str(child.json()['run_id']))
+    expect(page.locator('#retryRequest')).to_be_hidden()
+    expect(page.locator('#approveTask')).to_be_disabled()
+    assert page.request.get(root).json()==parent
+    assert calls==['analyst','developer','reviewer']
+    # Explicitly complete the current child on the same fixture, then approve it.
+    page.locator('#autoPlan').click()
+    expect(page.locator('#approveTask')).to_be_enabled(timeout=20000)
+    page.locator('#approveTask').click()
+    expect(page.locator('#taskMeta')).to_contain_text('План согласован')
+    result=page.request.get('/taskflow/v2/runs/'+str(child.json()['run_id'])).json()
+    assert result['owner_decision']=='approved' and not result['code_executed'] and not result['qa_verified']
+    assert calls==['analyst','developer','reviewer']*2

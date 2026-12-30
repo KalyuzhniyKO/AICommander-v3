@@ -2,6 +2,16 @@
 
 [Русский](HERMES_OWNER_CONTROLS.md)
 
+## Returning a plan for changes
+
+In Hermes mode open the latest run for the task. In **Owner decision**, describe what must change and how to verify it. Select **Reject and revise**. For an older refusal saved without an explanation, add the missing reason first. Include only information authorized for the planning model.
+
+The service saves the rejection before checking the route. With verified free pricing, usage and quota the panel starts a new run. The analyst and developer receive the previous plan, findings and rejection reason. The reviewer checks the revised plan against the feedback. Later reviewer revisions carry the latest owner feedback. A pause preserves this feedback alongside the current status. If the model is unavailable, reopen the saved refusal and request revision once the free route recovers.
+
+**After a connection loss**, retry an uncertain owner request with the existing retry button. After a confirmed decision, **Retry sync** only rereads state. The panel can then start a revision if the exact rejected snapshot is still current. Reloading alone never triggers inference. After a conflict between tabs, check the selected plan number and content before deciding.
+
+SQLite serializes new plan creation and owner decisions. If a child commits first, a new decision on the parent returns HTTP 409 with `superseded_plan`. If the decision commits first, the changed parent version blocks creation from its old snapshot. Replaying the exact saved decision returns the stored response. Earlier plans remain readable. Reviewer approval leaves the owner decision pending.
+
 A manual Hermes model step now waits up to 120 seconds, matching auto-plan. Other manual commands keep the 15-second timeout. If a response is lost, check saved operations and reuse the same command key.
 
 The panel now manages existing Hermes v2 **planning** after runtime spending gates:
@@ -20,6 +30,7 @@ explicit and passes the backend global/project/task budget gate before transport
 Default settings deny dispatch with a visible reason. Architect is explicitly
 selected for a new plan and adds a step. Approving a plan establishes planning
 acceptance only, not code/QA/independent review, spending authority or merge/deploy.
+New owner decisions apply only to the latest Hermes plan for a task; older versions remain in history. A replay of a recorded decision with the same key remains valid and does not change a newer run.
 Cancellation is final and does not refund unknown or spent costs.
 
 Existing Basic/CSRF/version/idempotency controls remain. A lost model-step response

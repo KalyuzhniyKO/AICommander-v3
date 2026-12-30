@@ -100,7 +100,7 @@ class Taskflow:
             raise FlowError("task_not_found", "Задача не найдена", 404)
         return task['description']
 
-    def create(self, task_id, request: CreateRun, *, before_insert=None):
+    def create(self, task_id, request: CreateRun, *, before_insert=None, creation_reason=""):
         key, fingerprint = digest(request.idempotency_key), digest(request.model_dump())
         with self.transaction(write=True):
             self._task(task_id)
@@ -116,7 +116,7 @@ class Taskflow:
             run_id = cur.lastrowid
             roles = ROLES if self.mode == 'mock' else (('analyst','architect','developer','reviewer') if request.include_architect else ('analyst','developer','reviewer'))
             self.conn.executemany("INSERT INTO taskflow_stages(run_id,role,position,status) VALUES(?,?,?,'pending')", [(run_id,r,i) for i,r in enumerate(roles)])
-            self._event(run_id, 'create', None, 'planned', 1, '')
+            self._event(run_id, 'create', None, 'planned', 1, redact(creation_reason))
             return self._snapshot(run_id)
 
     def _event(self, run_id, action, previous, status, version, reason):
@@ -145,6 +145,14 @@ class Taskflow:
             raise FlowError("idempotency_conflict", "Ключ уже использован с другим запросом")
         if row['version'] != request.expected_version:
             raise FlowError("stale_version", "Версия изменилась; перечитайте состояние процесса")
+        # A new owner decision must target the newest Hermes plan. The preceding
+        # idempotency lookup still permits replay of an already committed decision.
+        # This check and the transition share the same BEGIN IMMEDIATE transaction.
+        if owner and self.mode == 'hermes' and self.conn.execute(
+            "SELECT 1 FROM taskflow_runs WHERE task_id=? AND director_mode=? AND id>? LIMIT 1",
+            (row['task_id'], self.mode, run_id),
+        ).fetchone():
+            raise FlowError('superseded_plan', 'Есть более новая версия плана; откройте её для решения')
         if action != 'cancel' and self.conn.execute("SELECT 1 FROM taskflow_operations WHERE run_id=? AND state IN ('running','result_ready','unknown')", (run_id,)).fetchone():
             raise FlowError("operation_pending", "Сначала завершите или разрешите сохранённую операцию")
         return self._commit_action(row, action, redact(request.reason), key, fingerprint)
@@ -190,6 +198,8 @@ class Taskflow:
             self._stage_status(run_id, self._next_role(run_id), row['status'])
         elif action == 'resume':
             self._require(row, {'blocked', 'failed'})
+            if self.mode == 'hermes' and row['block_code'] == 'owner_rejected':
+                raise FlowError('revision_required', 'Отклонённый план требует нового цикла доработки')
             role = self._next_role(run_id)
             if role is not None and row['steps_done'] >= row['max_steps']:
                 raise FlowError('step_limit', 'Лимит шагов исчерпан; продолжение этого процесса запрещено')
@@ -201,10 +211,18 @@ class Taskflow:
             row.update(status='cancelled', reason=reason, block_code=None)
             self.conn.execute("UPDATE taskflow_stages SET status='cancelled' WHERE run_id=? AND status!='completed'", (run_id,))
         elif action in {'owner_approve', 'owner_reject'}:
-            self._require(row, {'awaiting_owner'})
+            # A previously rejected plan from older releases may lack feedback.
+            # Permit a single new refusal event to add the missing reason, not approval of the old plan.
+            missing_feedback = (self.mode == 'hermes' and action == 'owner_reject'
+                and row['status'] == 'blocked' and row['block_code'] == 'owner_rejected'
+                and row['owner_decision'] == 'rejected' and not row['reason'].strip())
+            if not missing_feedback:
+                self._require(row, {'awaiting_owner'})
             if action == 'owner_approve':
                 row.update(status='done', owner_decision='approved', reason=reason, block_code=None)
             else:
+                if self.mode == 'hermes' and not reason.strip():
+                    raise FlowError('rejection_reason_required', 'Укажите причину отклонения плана', 422)
                 row.update(status='blocked', owner_decision='rejected', reason=reason, block_code='owner_rejected')
         else:
             raise FlowError('invalid_action', 'Неизвестная команда', 422)
